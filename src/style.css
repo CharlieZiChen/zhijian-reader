@@ -803,12 +803,13 @@ button { color: inherit; }
   padding-inline: 12px;
   color: var(--compact-fg, var(--ink));
   background: var(--compact-bg, var(--surface));
-  font: 500 15px/1.35 var(--reader-family);
+  font: 500 var(--compact-font-size, 15px)/1.15 var(--reader-family);
   cursor: grab;
   user-select: none;
 }
 .compact-reader:active { cursor: grabbing; }
 .compact-text {
+  min-width: 0;
   overflow: hidden;
   outline: none;
   white-space: pre;

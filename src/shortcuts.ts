@@ -80,7 +80,7 @@ export function shortcutBindingFromEvent(event: KeyboardEvent): ShortcutBinding 
   if (pressed.length > 1) return
   const modifier = pressed[0] ?? null
   const key = event.code
-  if (functionKey.test(key) || (modifier && (letterOrDigit.test(key) || Object.hasOwn(specialKeys, key)))) {
+  if (functionKey.test(key) || letterOrDigit.test(key) || Object.hasOwn(specialKeys, key)) {
     return { modifier, key }
   }
 }

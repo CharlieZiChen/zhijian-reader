@@ -53,6 +53,11 @@ const ACTIONS: [Action; 14] = [
     Action::Quit,
 ];
 
+const HIDE_ACTIONS: [(Action, &str); 2] = [
+    (Action::TemporaryHide, "临时隐藏"),
+    (Action::TogglePermanentHide, "永久隐藏"),
+];
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Modifier {
@@ -130,10 +135,10 @@ impl Binding {
                 | "PageDown"
                 | "Insert"
         );
-        if function_key || self.modifier.is_some() && (letter || digit || special_key) {
+        if function_key || letter || digit || special_key {
             return Ok(());
         }
-        Err("请使用一个修饰键加一个按键，或单独使用 F1–F12。".into())
+        Err("该按键不可用。请选择一个键，或使用一个修饰键加一个键。".into())
     }
 }
 
@@ -210,7 +215,10 @@ fn set_quit_binding(app: &AppHandle, settings: Option<&ShortcutSettings>) -> Res
     if let Some(item) = app.try_state::<QuitMenu>() {
         item.0
             .set_accelerator(
-                settings.map(|settings| settings.shortcuts[&Action::Quit].accelerator()),
+                settings
+                    .map(|settings| &settings.shortcuts[&Action::Quit])
+                    .filter(|binding| binding.modifier.is_some())
+                    .map(Binding::accelerator),
             )
             .map_err(|error| format!("无法设置退出快捷键：{error}"))?;
     }
@@ -277,6 +285,25 @@ pub async fn set_shortcut_settings(
         if state.compact {
             return Err("请先退出摸鱼模式，再保存快捷键。".into());
         }
+        for (action, label) in HIDE_ACTIONS {
+            let binding = &settings.shortcuts[&action];
+            if binding == &state.settings.shortcuts[&action] {
+                continue;
+            }
+            let accelerator = binding.accelerator();
+            let key = accelerator
+                .parse::<Shortcut>()
+                .map_err(|_| format!("系统无法识别「{label}」的快捷键 {accelerator}。"))?;
+            app.global_shortcut().register(key).map_err(|_| {
+                format!(
+                    "无法注册「{label}」的快捷键 {accelerator}。请更换受系统或其他应用占用的按键。"
+                )
+            })?;
+            if let Err(error) = app.global_shortcut().unregister(key) {
+                state.registered.push(key);
+                return Err(format!("无法释放快捷键 {accelerator}：{error}"));
+            }
+        }
         if !state.editor_active {
             set_quit_binding(app, Some(&settings))?;
         }
@@ -321,10 +348,7 @@ impl ShortcutStateData {
         if !self.registered.is_empty() {
             return Err("上次使用的隐藏快捷键尚未释放，请重新启动纸间书架后重试。".into());
         }
-        for (action, label) in [
-            (Action::TemporaryHide, "临时隐藏"),
-            (Action::TogglePermanentHide, "永久隐藏"),
-        ] {
+        for (action, label) in HIDE_ACTIONS {
             let accelerator = self.settings.shortcuts[&action].accelerator();
             let Ok(key) = accelerator.parse::<Shortcut>() else {
                 self.unregister(app);
@@ -418,6 +442,8 @@ mod tests {
         );
         assert!(settings.validate().is_ok());
         settings.shortcuts.get_mut(&Action::Previous).unwrap().key = "KeyK".into();
+        assert!(settings.validate().is_ok());
+        settings.shortcuts.get_mut(&Action::Previous).unwrap().key = "AltLeft".into();
         assert!(settings.validate().is_err());
     }
 }

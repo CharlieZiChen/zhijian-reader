@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
 import {
@@ -12,6 +12,7 @@ import {
   shortcutNames,
   temporaryHideDuration,
   type ShortcutAction,
+  type ShortcutBinding,
   type ShortcutSettingsData,
 } from './shortcuts'
 
@@ -27,9 +28,12 @@ const emit = defineEmits<{
 
 const dialog = ref<HTMLDialogElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
+const singleKeyDialog = ref<HTMLDialogElement | null>(null)
+const cancelSingleKeyButton = ref<HTMLButtonElement | null>(null)
 const draft = ref(copyShortcutSettings(props.settings))
 const seconds = ref<number | string>(props.settings.temporaryHideSeconds)
 const recording = ref<ShortcutAction | null>(null)
+const pendingSingleKey = ref<{ action: ShortcutAction; binding: ShortcutBinding } | null>(null)
 const feedback = ref('')
 const hideActions = ['temporaryHide', 'togglePermanentHide'] as const
 const otherActions = shortcutActions.filter(action => !hideActions.some(hideAction => hideAction === action))
@@ -39,6 +43,7 @@ const shortcutGroups = [
 ]
 const modifierOnly = /^(?:Alt|Control|Meta|Shift)(?:Left|Right)$/
 let activation: Promise<void> | undefined
+let recordingButton: HTMLButtonElement | null = null
 
 const durationValid = computed(() => {
   const value = Number(seconds.value)
@@ -55,6 +60,7 @@ async function setNativeEditorActive(active: boolean) {
 }
 
 onMounted(() => {
+  window.addEventListener('keydown', onRecordingKeydown, true)
   activation = setNativeEditorActive(true)
   void activation.then(() => {
     dialog.value?.showModal()
@@ -63,42 +69,41 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onRecordingKeydown, true)
+  if (singleKeyDialog.value?.open) singleKeyDialog.value.close()
   if (dialog.value?.open) dialog.value.close()
   void activation?.then(() => setNativeEditorActive(false))
 })
 
 function stopRecording() {
+  recordingButton = null
   recording.value = null
   feedback.value = ''
 }
 
-function recordShortcut(action: ShortcutAction) {
+function recordShortcut(action: ShortcutAction, event: MouseEvent) {
   if (recording.value === action) {
-    stopRecording()
-  } else {
-    recording.value = action
-    feedback.value = ''
-  }
-}
-
-function onDialogKeydown(event: KeyboardEvent) {
-  const action = recording.value
-  if (!action) return
-  const unmodified = !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
-  if (event.code === 'Tab' && unmodified) {
     stopRecording()
     return
   }
+  recordingButton = event.currentTarget as HTMLButtonElement
+  recording.value = action
+  feedback.value = ''
+  recordingButton.focus({ preventScroll: true })
+}
+
+function onRecordingKeydown(event: KeyboardEvent) {
+  const action = recording.value
+  if (!action || !dialog.value?.open || pendingSingleKey.value || props.saving || event.isComposing) return
+  // macOS WebKit can target the page instead of the clicked recording button.
+  const target = event.target
+  if (target !== recordingButton && target !== document.body && target !== document.documentElement) return
   event.preventDefault()
   event.stopPropagation()
   if (event.repeat || modifierOnly.test(event.code)) return
-  if (event.code === 'Escape' && unmodified) {
-    stopRecording()
-    return
-  }
   const binding = shortcutBindingFromEvent(event)
   if (!binding) {
-    feedback.value = '使用一个修饰键和另一个键，或单独按 F1–F12。'
+    feedback.value = '请按一个键，或按一个修饰键和另一个键。'
     return
   }
   const conflict = shortcutActions.find(other => other !== action && sameShortcut(draft.value.shortcuts[other], binding))
@@ -106,8 +111,28 @@ function onDialogKeydown(event: KeyboardEvent) {
     feedback.value = `${shortcutLabel(binding)} 已用于「${shortcutNames[conflict]}」。`
     return
   }
+  if (!binding.modifier) {
+    pendingSingleKey.value = { action, binding }
+    stopRecording()
+    void nextTick(() => {
+      singleKeyDialog.value?.showModal()
+      cancelSingleKeyButton.value?.focus()
+    })
+    return
+  }
   draft.value.shortcuts[action] = binding
   stopRecording()
+}
+
+function finishSingleKey(confirmed: boolean) {
+  const candidate = pendingSingleKey.value
+  if (candidate && confirmed) draft.value.shortcuts[candidate.action] = candidate.binding
+  singleKeyDialog.value?.close()
+  pendingSingleKey.value = null
+}
+
+function ignoreConfirmationRepeat(event: KeyboardEvent) {
+  if (event.repeat) event.preventDefault()
 }
 
 function dismiss() {
@@ -123,7 +148,7 @@ function restoreDefaults() {
 }
 
 function save() {
-  if (!durationValid.value || props.saving || recording.value) return
+  if (!durationValid.value || props.saving || recording.value || pendingSingleKey.value) return
   const settings = copyShortcutSettings(draft.value)
   settings.temporaryHideSeconds = Number(seconds.value)
   emit('save', settings)
@@ -132,13 +157,13 @@ function save() {
 
 <template>
   <dialog ref="dialog" class="shortcut-settings" aria-labelledby="shortcut-settings-title"
-    aria-describedby="shortcut-settings-help" @keydown.capture="onDialogKeydown" @cancel.prevent="dismiss"
+    aria-describedby="shortcut-settings-help" @cancel.prevent="dismiss"
     @click.self="dismiss">
     <form class="shortcut-form" @submit.prevent="save">
       <header class="shortcut-header">
         <div>
           <h2 id="shortcut-settings-title">快捷键设置</h2>
-          <p id="shortcut-settings-help">点选一项后按键录入。使用一个修饰键和另一个键，或单独按 F1–F12。</p>
+          <p id="shortcut-settings-help">点选一项后录入单键或组合键。单键需确认，点按同一项可取消录入。</p>
         </div>
         <button ref="closeButton" type="button" class="icon-button" aria-label="关闭快捷键设置" :disabled="saving"
           @click="emit('close')"><Icon name="close" :size="18" /></button>
@@ -153,7 +178,7 @@ function save() {
               <span>{{ shortcutNames[action] }}</span>
               <button type="button" class="binding-button" :aria-pressed="recording === action"
                 :aria-label="`${shortcutNames[action]}，当前为 ${shortcutLabel(draft.shortcuts[action])}`"
-                :disabled="saving" @click="recordShortcut(action)">
+                :disabled="saving" @click="recordShortcut(action, $event)">
                 <span v-if="recording === action">按下快捷键</span>
                 <kbd v-else>{{ shortcutLabel(draft.shortcuts[action]) }}</kbd>
               </button>
@@ -179,12 +204,27 @@ function save() {
         <div class="shortcut-actions">
           <button type="button" class="secondary-button" :disabled="saving" @click="restoreDefaults">恢复默认</button>
           <button type="button" class="secondary-button" :disabled="saving" @click="emit('close')">取消</button>
-          <button type="submit" class="primary-button" :disabled="saving || !durationValid || !!recording">
+          <button type="submit" class="primary-button" :disabled="saving || !durationValid || !!recording || !!pendingSingleKey">
             {{ saving ? '正在保存' : '保存设置' }}
           </button>
         </div>
       </footer>
     </form>
+  </dialog>
+  <dialog ref="singleKeyDialog" class="shortcut-settings single-key-dialog" aria-labelledby="single-key-title"
+    aria-describedby="single-key-description" @cancel.prevent="finishSingleKey(false)"
+    @keydown.capture="ignoreConfirmationRepeat">
+    <h2 id="single-key-title">使用单键快捷键？</h2>
+    <p v-if="pendingSingleKey" id="single-key-description">
+      单独按 <kbd>{{ shortcutLabel(pendingSingleKey.binding) }}</kbd> 会触发「{{ shortcutNames[pendingSingleKey.action] }}」。
+      {{ hideActions.some(action => action === pendingSingleKey?.action)
+        ? '摸鱼模式开启时，在其他应用中按这个键也会触发，可能影响输入。'
+        : '在纸间书架中按这个键时，可能会误触。' }}
+    </p>
+    <div class="single-key-actions">
+      <button ref="cancelSingleKeyButton" type="button" class="secondary-button" @click="finishSingleKey(false)">取消</button>
+      <button type="button" class="primary-button" @click="finishSingleKey(true)">确认使用单键</button>
+    </div>
   </dialog>
 </template>
 
@@ -273,4 +313,9 @@ function save() {
 .shortcut-footer .shortcut-error { margin: 0 0 8px; }
 .shortcut-actions { display: flex; gap: 8px; }
 .shortcut-actions > :first-child { margin-right: auto; }
+.single-key-dialog { width: min(400px, calc(100vw - 40px)); padding: 18px 20px; }
+.single-key-dialog h2 { margin: 0 0 6px; font: 700 18px/1.35 var(--serif); }
+.single-key-dialog p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+.single-key-dialog kbd { color: var(--ink); }
+.single-key-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 </style>

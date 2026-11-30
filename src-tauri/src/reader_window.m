@@ -2,6 +2,9 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <objc/runtime.h>
+#import <os/log.h>
+#include <stdatomic.h>
+#import "reader_text_style.h"
 
 typedef NS_ENUM(int, ReaderMode) {
     ReaderModeNormal = 0,
@@ -15,12 +18,13 @@ typedef NS_ENUM(NSInteger, CompactVisibility) {
     CompactHiddenUntilToggled,
 };
 
-typedef void (*SampleCompletion)(void *, int);
+typedef void (*SampleCompletion)(void *, int, int, double);
 static const CGFloat compactHeight = 30.0;
 static const CGFloat compactMinimumWidth = 220.0;
 static const CGFloat compactMaximumWidth = 800.0;
 static const CGFloat compactInitialWidth = 440.0;
 static const char readerWindowStateKey = 0;
+static const ReaderTextStyle noTextStyle = { -1, 0 };
 
 @interface ReaderWindowState : NSObject
 @property ReaderMode mode;
@@ -39,10 +43,24 @@ static const char readerWindowStateKey = 0;
 @property CGDirectDisplayID filterDisplay;
 @property CGWindowID filterWindow;
 @property (strong, nullable) SCContentFilter *filter;
+@property ReaderTextStyle textStyle;
+@property NSRect textStyleFrame;
+@property CGDirectDisplayID textStyleDisplay;
+@property NSTimeInterval nextTextSample;
+@property BOOL captureSampleReported;
 @end
 
 @implementation ReaderWindowState
 @end
+
+static os_log_t readerCaptureLog(void) {
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create("local.codex.zhijian-reader", "appearance");
+    });
+    return log;
+}
 
 static ReaderWindowState *windowState(NSWindow *window) {
     ReaderWindowState *state = objc_getAssociatedObject(window, &readerWindowStateKey);
@@ -126,6 +144,7 @@ static void restoreCompactWindow(NSWindow *window, ReaderWindowState *state) {
     }
     [window setFrame:frame display:NO];
     state.compactVisibility = CompactVisible;
+    state.nextTextSample = 0;
     [window orderFrontRegardless];
 }
 
@@ -209,6 +228,7 @@ int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
             | NSWindowCollectionBehaviorIgnoresCycle;
         window.level = NSFloatingWindowLevel;
         window.hasShadow = NO;
+        state.captureSampleReported = NO;
         [window setFrame:compactFrameOnScreen(proposed, visible) display:YES];
     } else {
         NSRect requestedFrame = oldFrame;
@@ -225,6 +245,7 @@ int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
         window.styleMask = requestedMode == ReaderModeNormal ? state.normalStyle : borderlessStyle;
         [window setFrame:requestedFrame display:YES];
         state.filter = nil;
+        state.nextTextSample = 0;
     }
     state.mode = requestedMode;
     state.modeRevision++;
@@ -251,10 +272,16 @@ int zj_resize_compact_window(void *nativeWindow, double delta) {
 }
 
 int zj_reader_capture_status(void) {
+    int status = 2;
     if (@available(macOS 14.0, *)) {
-        return CGPreflightScreenCaptureAccess() ? 0 : 1;
+        status = CGPreflightScreenCaptureAccess() ? 0 : 1;
     }
-    return 2;
+    static atomic_int previouslyReported = -1;
+    if (atomic_exchange(&previouslyReported, status) != status) {
+        const char *label = status == 0 ? "granted" : status == 1 ? "required" : "unsupported";
+        os_log_info(readerCaptureLog(), "Screen capture permission: %{public}s", label);
+    }
+    return status;
 }
 
 int zj_request_reader_capture_permission(void) {
@@ -262,6 +289,11 @@ int zj_request_reader_capture_permission(void) {
         return CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess();
     }
     return 0;
+}
+
+int zj_open_reader_capture_settings(void) {
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
+    return [NSWorkspace.sharedWorkspace openURL:url];
 }
 
 typedef struct {
@@ -320,20 +352,84 @@ static int dominantColor(CGImageRef image) {
                  | (best.blue / best.count));
 }
 
-static void captureRegion(SCContentFilter *filter, CGRect region, void (^finish)(int))
-    API_AVAILABLE(macos(14.0));
+// Keep the typography crop within the window underneath the center of the bar.
+// The color sample still comes from the actual display composition.
+static CGRect nearbyTextRegion(CGDirectDisplayID display, CGWindowID overlay, CGRect bar) {
+    CGRect displayBounds = CGDisplayBounds(display);
+    CGPoint center = CGPointMake(CGRectGetMidX(bar) + displayBounds.origin.x,
+                                 CGRectGetMidY(bar) + displayBounds.origin.y);
+    NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenBelowWindow | kCGWindowListExcludeDesktopElements, overlay));
+    for (NSDictionary *window in windows) {
+        CGRect bounds;
+        NSDictionary *description = window[(__bridge NSString *)kCGWindowBounds];
+        if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == NSProcessInfo.processInfo.processIdentifier
+            || description == nil
+            || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)description, &bounds)
+            || !CGRectContainsPoint(bounds, center)) {
+            continue;
+        }
+        bounds = CGRectOffset(CGRectIntersection(bounds, displayBounds),
+                              -displayBounds.origin.x, -displayBounds.origin.y);
+        return CGRectIntersection(bounds, CGRectInset(bar, 0, -56));
+    }
+    return CGRectNull;
+}
 
-static void captureRegion(SCContentFilter *filter, CGRect region, void (^finish)(int)) {
+typedef void (^CaptureCompletion)(int, ReaderTextStyle);
+
+static void captureRegion(SCContentFilter *filter, CGRect bar, CGRect textRegion,
+                          CaptureCompletion finish) API_AVAILABLE(macos(14.0));
+
+static void captureRegion(SCContentFilter *filter, CGRect bar, CGRect textRegion,
+                          CaptureCompletion finish) {
+    BOOL analyzeText = !CGRectIsEmpty(textRegion);
+    CGRect region = analyzeText ? CGRectUnion(bar, textRegion) : bar;
     SCStreamConfiguration *configuration = [SCStreamConfiguration new];
     configuration.sourceRect = region;
-    configuration.width = SAMPLE_WIDTH;
-    configuration.height = SAMPLE_HEIGHT;
+    CGFloat scale = MAX(1, filter.pointPixelScale);
+    configuration.width = analyzeText ? (size_t)ceil(region.size.width * scale) : SAMPLE_WIDTH;
+    configuration.height = analyzeText ? (size_t)ceil(region.size.height * scale) : SAMPLE_HEIGHT;
     configuration.showsCursor = NO;
     configuration.scalesToFit = YES;
-    configuration.preservesAspectRatio = NO;
+    configuration.preservesAspectRatio = analyzeText;
     [SCScreenshotManager captureImageWithFilter:filter configuration:configuration
                               completionHandler:^(CGImageRef image, NSError *error) {
-        finish(error == nil ? dominantColor(image) : -1);
+        if (error != nil || image == NULL || !analyzeText) {
+            finish(error == nil ? dominantColor(image) : -1, noTextStyle);
+            return;
+        }
+        // Both crops share the same display frame. Keep their top-left pixel coordinates.
+        CGFloat scaleX = CGImageGetWidth(image) / region.size.width;
+        CGFloat scaleY = CGImageGetHeight(image) / region.size.height;
+        CGRect barPixels = CGRectMake((bar.origin.x - region.origin.x) * scaleX,
+                                      (bar.origin.y - region.origin.y) * scaleY,
+                                      bar.size.width * scaleX, bar.size.height * scaleY);
+        CGRect textPixels = CGRectIntegral(CGRectMake((textRegion.origin.x - region.origin.x) * scaleX,
+                                                      (textRegion.origin.y - region.origin.y) * scaleY,
+                                                      textRegion.size.width * scaleX, textRegion.size.height * scaleY));
+        CGImageRef backdrop = CGImageCreateWithImageInRect(image, CGRectIntegral(barPixels));
+        int rgb = dominantColor(backdrop);
+        if (backdrop != NULL) {
+            CGImageRelease(backdrop);
+        }
+        CGImageRef nearby = rgb < 0 ? NULL : CGImageCreateWithImageInRect(image, textPixels);
+        if (nearby == NULL) {
+            finish(rgb, noTextStyle);
+            return;
+        }
+        CGRect target = CGRectOffset(barPixels, -textPixels.origin.x, -textPixels.origin.y);
+        static dispatch_queue_t textQueue;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            textQueue = dispatch_queue_create("local.codex.zhijian-reader.text-style", DISPATCH_QUEUE_SERIAL);
+        });
+        dispatch_async(textQueue, ^{
+            ReaderTextStyle style = noTextStyle;
+            zj_analyze_reader_text(nearby, scaleY, target, rgb, &style);
+            CGImageRelease(nearby);
+            finish(rgb, style);
+        });
     }];
 }
 
@@ -341,9 +437,10 @@ void zj_sample_reader_backdrop(void *nativeWindow, SampleCompletion completion, 
     NSWindow *window = (__bridge NSWindow *)nativeWindow;
     ReaderWindowState *state = windowState(window);
     NSScreen *screen = window.screen;
-    if (state.mode != ReaderModeCompact || !window.isVisible || screen == nil
+    if (state.mode != ReaderModeCompact || state.compactVisibility != CompactVisible
+        || !window.isVisible || screen == nil
         || zj_reader_capture_status() != 0) {
-        completion(context, -1);
+        completion(context, -1, -1, 0);
         return;
     }
     if (@available(macOS 14.0, *)) {
@@ -352,7 +449,7 @@ void zj_sample_reader_backdrop(void *nativeWindow, SampleCompletion completion, 
         NSRect frame = window.frame;
         NSRect visible = NSIntersectionRect(frame, screen.frame);
         if (displayID == 0 || windowID == 0 || NSWidth(visible) < 8 || NSHeight(visible) < 8) {
-            completion(context, -1);
+            completion(context, -1, -1, 0);
             return;
         }
 
@@ -360,9 +457,13 @@ void zj_sample_reader_backdrop(void *nativeWindow, SampleCompletion completion, 
         CGRect region = CGRectMake(NSMinX(visible) - NSMinX(screen.frame),
                                    NSMaxY(screen.frame) - NSMaxY(visible),
                                    NSWidth(visible), NSHeight(visible));
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        BOOL refreshStyle = now >= state.nextTextSample || state.textStyleDisplay != displayID
+            || !NSEqualRects(state.textStyleFrame, frame);
+        CGRect textRegion = refreshStyle ? nearbyTextRegion(displayID, windowID, region) : CGRectNull;
         NSUInteger revision = state.modeRevision;
         __block BOOL completed = NO;
-        void (^finish)(int) = ^(int rgb) {
+        CaptureCompletion finish = ^(int rgb, ReaderTextStyle style) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!completed) {
                     completed = YES;
@@ -370,21 +471,32 @@ void zj_sample_reader_backdrop(void *nativeWindow, SampleCompletion completion, 
                     if (current && rgb < 0) {
                         state.filter = nil;
                     }
-                    completion(context, current ? rgb : -1);
+                    if (current && rgb >= 0 && !state.captureSampleReported) {
+                        state.captureSampleReported = YES;
+                        os_log_info(readerCaptureLog(), "Sampled the compact reader background");
+                    }
+                    if (current && rgb >= 0 && refreshStyle) {
+                        state.textStyle = style;
+                        state.textStyleFrame = frame;
+                        state.textStyleDisplay = displayID;
+                        state.nextTextSample = now + 2.5;
+                    }
+                    ReaderTextStyle result = current && rgb >= 0 ? state.textStyle : noTextStyle;
+                    completion(context, current ? rgb : -1, result.foreground, result.pointSize);
                 }
             });
         };
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
-                       dispatch_get_main_queue(), ^{ finish(-1); });
+                       dispatch_get_main_queue(), ^{ finish(-1, noTextStyle); });
 
         if (state.filter != nil && state.filterDisplay == displayID && state.filterWindow == windowID) {
-            captureRegion(state.filter, region, finish);
+            captureRegion(state.filter, region, textRegion, finish);
             return;
         }
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
                                                      completionHandler:^(SCShareableContent *content, NSError *error) {
             if (error != nil || content == nil) {
-                finish(-1);
+                finish(-1, noTextStyle);
                 return;
             }
             SCDisplay *display = nil;
@@ -401,23 +513,38 @@ void zj_sample_reader_backdrop(void *nativeWindow, SampleCompletion completion, 
                     break;
                 }
             }
-            if (display == nil || overlay == nil) {
-                finish(-1);
+            if (display == nil) {
+                finish(-1, noTextStyle);
                 return;
             }
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[overlay]];
+            SCContentFilter *filter = nil;
+            if (overlay != nil) {
+                filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[overlay]];
+            } else {
+                for (SCRunningApplication *app in content.applications) {
+                    if (app.processID == NSProcessInfo.processInfo.processIdentifier) {
+                        filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[app]
+                                                         exceptingWindows:@[]];
+                        break;
+                    }
+                }
+            }
+            if (filter == nil) {
+                finish(-1, noTextStyle);
+                return;
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (completed || state.modeRevision != revision || !NSEqualRects(frame, window.frame)) {
-                    finish(-1);
+                    finish(-1, noTextStyle);
                     return;
                 }
                 state.filter = filter;
                 state.filterDisplay = displayID;
                 state.filterWindow = windowID;
-                captureRegion(filter, region, finish);
+                captureRegion(filter, region, textRegion, finish);
             });
         }];
     } else {
-        completion(context, -1);
+        completion(context, -1, -1, 0);
     }
 }

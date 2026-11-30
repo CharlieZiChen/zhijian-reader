@@ -19,9 +19,12 @@ pub enum ReaderCaptureStatus {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReaderBackdrop {
     background: String,
-    foreground: &'static str,
+    foreground: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    font_size: Option<f64>,
 }
 
 #[tauri::command]
@@ -65,10 +68,12 @@ pub async fn request_reader_capture_permission(window: WebviewWindow) -> Result<
     platform::request_permission(window).await
 }
 
-fn backdrop(rgb: i32) -> Option<ReaderBackdrop> {
-    if !(0..=0xff_ffff).contains(&rgb) {
-        return None;
-    }
+#[tauri::command]
+pub async fn open_reader_capture_settings(window: WebviewWindow) -> Result<(), String> {
+    platform::open_capture_settings(window).await
+}
+
+fn luminance(rgb: i32) -> f64 {
     let channel = |shift: i32| {
         let value = f64::from((rgb >> shift) & 0xff) / 255.0;
         if value <= 0.04045 {
@@ -77,16 +82,30 @@ fn backdrop(rgb: i32) -> Option<ReaderBackdrop> {
             ((value + 0.055) / 1.055).powf(2.4)
         }
     };
-    let luminance = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
-    let dark_contrast = (luminance + 0.05) / 0.05;
-    let light_contrast = 1.05 / (luminance + 0.05);
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn backdrop(rgb: i32, nearby_foreground: i32, point_size: f64) -> Option<ReaderBackdrop> {
+    let valid_color = 0..=0xff_ffff;
+    if !valid_color.contains(&rgb) {
+        return None;
+    }
+    let background = luminance(rgb) + 0.05;
+    let use_nearby = valid_color.contains(&nearby_foreground) && {
+        let foreground = luminance(nearby_foreground) + 0.05;
+        foreground.max(background) / foreground.min(background) >= 4.5
+    };
+    let foreground = if use_nearby {
+        nearby_foreground
+    } else if background / 0.05 >= 1.05 / background {
+        0
+    } else {
+        0xff_ffff
+    };
     Some(ReaderBackdrop {
         background: format!("#{rgb:06x}"),
-        foreground: if dark_contrast >= light_contrast {
-            "#000000"
-        } else {
-            "#ffffff"
-        },
+        foreground: format!("#{foreground:06x}"),
+        font_size: (11.0..=23.0).contains(&point_size).then_some(point_size),
     })
 }
 
@@ -105,9 +124,10 @@ mod platform {
         fn zj_handle_reader_hide_shortcut(window: *mut c_void, permanent: i32, seconds: u32);
         fn zj_reader_capture_status() -> i32;
         fn zj_request_reader_capture_permission() -> i32;
+        fn zj_open_reader_capture_settings() -> i32;
         fn zj_sample_reader_backdrop(
             window: *mut c_void,
-            completion: extern "C" fn(*mut c_void, i32),
+            completion: extern "C" fn(*mut c_void, i32, i32, f64),
             context: *mut c_void,
         );
     }
@@ -196,10 +216,21 @@ mod platform {
         .await
     }
 
-    extern "C" fn finish_sample(context: *mut c_void, rgb: i32) {
+    pub async fn open_capture_settings(window: WebviewWindow) -> Result<(), String> {
+        on_main(window, |_| {
+            if unsafe { zj_open_reader_capture_settings() } != 0 {
+                Ok(())
+            } else {
+                Err("无法打开系统设置。请在「隐私与安全性」中找到屏幕录制权限。".into())
+            }
+        })
+        .await
+    }
+
+    extern "C" fn finish_sample(context: *mut c_void, rgb: i32, text_rgb: i32, point_size: f64) {
         // The native adapter completes each request once, including its timeout path.
-        let send = unsafe { Box::from_raw(context.cast::<SyncSender<i32>>()) };
-        let _ = send.send(rgb);
+        let send = unsafe { Box::from_raw(context.cast::<SyncSender<Option<ReaderBackdrop>>>()) };
+        let _ = send.send(backdrop(rgb, text_rgb, point_size));
     }
 
     pub async fn sample(window: WebviewWindow) -> Result<Option<ReaderBackdrop>, String> {
@@ -208,18 +239,19 @@ mod platform {
         window
             .run_on_main_thread(move || {
                 let Ok(native) = native_window(&context) else {
-                    let _ = send.send(-1);
+                    let _ = send.send(None);
                     return;
                 };
                 let sender = Box::into_raw(Box::new(send)).cast();
                 unsafe { zj_sample_reader_backdrop(native, finish_sample, sender) };
             })
             .map_err(|error| format!("无法访问阅读窗口：{error}"))?;
-        let rgb = tauri::async_runtime::spawn_blocking(move || receive.recv())
+        let sample = tauri::async_runtime::spawn_blocking(move || receive.recv())
             .await
             .ok()
-            .and_then(Result::ok);
-        Ok(rgb.and_then(backdrop))
+            .and_then(Result::ok)
+            .flatten();
+        Ok(sample)
     }
 }
 
@@ -249,6 +281,10 @@ mod platform {
     pub async fn request_permission(_: WebviewWindow) -> Result<bool, String> {
         Ok(false)
     }
+
+    pub async fn open_capture_settings(_: WebviewWindow) -> Result<(), String> {
+        Err("该功能需要 macOS。".into())
+    }
 }
 
 #[cfg(test)]
@@ -257,13 +293,19 @@ mod tests {
 
     #[test]
     fn contrast_follows_the_captured_color() {
-        assert!(backdrop(-1).is_none());
-        assert!(backdrop(0x100_0000).is_none());
-        let light = backdrop(0xeae5dc).unwrap();
+        assert!(backdrop(-1, -1, 0.0).is_none());
+        assert!(backdrop(0x100_0000, -1, 0.0).is_none());
+        let light = backdrop(0xeae5dc, -1, 0.0).unwrap();
         assert_eq!(light.background, "#eae5dc");
         assert_eq!(light.foreground, "#000000");
-        assert_eq!(backdrop(0x10223a).unwrap().foreground, "#ffffff");
-        assert_eq!(backdrop(0x747474).unwrap().foreground, "#ffffff");
-        assert_eq!(backdrop(0x787878).unwrap().foreground, "#000000");
+        assert_eq!(backdrop(0x10223a, -1, 0.0).unwrap().foreground, "#ffffff");
+        assert_eq!(backdrop(0x747474, -1, 0.0).unwrap().foreground, "#ffffff");
+        assert_eq!(backdrop(0x787878, -1, 0.0).unwrap().foreground, "#000000");
+        let matched = backdrop(0xf0f0f0, 0x204060, 17.0).unwrap();
+        assert_eq!(matched.foreground, "#204060");
+        assert_eq!(matched.font_size, Some(17.0));
+        let low_contrast = backdrop(0xf0f0f0, 0xf5f5f5, f64::NAN).unwrap();
+        assert_eq!(low_contrast.foreground, "#000000");
+        assert_eq!(low_contrast.font_size, None);
     }
 }

@@ -152,6 +152,7 @@ pub fn run() {
             window_modes::sample_reader_backdrop,
             window_modes::reader_capture_status,
             window_modes::request_reader_capture_permission,
+            window_modes::open_reader_capture_settings,
         ])
         .run(tauri::generate_context!())
         .expect("无法打开纸间书架");

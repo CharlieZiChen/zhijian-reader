@@ -1,6 +1,6 @@
 [package]
 name = "zhijian-reader"
-version = "0.3.0"
+version = "0.3.2"
 description = "纸间书架，本地电子书阅读器"
 edition = "2021"
 

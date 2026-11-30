@@ -15,12 +15,12 @@ import type { Bookmark, BookSummary, ChapterContent, ImportReport, Position, Rea
 
 type Theme = 'paper' | 'white' | 'night'
 type ReadingMode = 'normal' | 'immersive' | 'compact'
-type CaptureStatus = 'granted' | 'required' | 'unsupported'
-type Backdrop = { background: string; foreground: string }
+type CaptureStatus = 'granted' | 'required' | 'unsupported' | 'unknown'
+type Backdrop = { background: string; foreground: string; fontSize?: number | null }
 type ReaderTextRun = { node: Text; offset: number }
 type ReaderSettings = { size: number; lineHeight: number; theme: Theme; face: 'serif' | 'sans' }
 const defaultSettings: ReaderSettings = { size: 21, lineHeight: 1.9, theme: 'paper', face: 'serif' }
-const compactPermissionSeenKey = 'paper-shelf-compact-permission-seen'
+const captureSetupNotice = '当前应用尚未获得录屏权限'
 
 function startupSettings(): ReaderSettings {
   try {
@@ -66,8 +66,9 @@ const bookmarkBusy = ref(false)
 const chapterPercent = ref(0)
 const readingMode = ref<ReadingMode>('normal')
 const changingMode = ref(false)
-const captureStatus = ref<CaptureStatus>('unsupported')
+const captureStatus = ref<CaptureStatus>('unknown')
 const capturePromptOpen = ref(false)
+const requestingCapturePermission = ref(false)
 const compactViewport = ref<HTMLElement | null>(null)
 const compactLines = shallowRef<CompactLine[]>([])
 const compactLineIndex = ref(0)
@@ -79,9 +80,14 @@ let openRequest = 0
 let resizeFrame = 0
 let backdropTimer: number | undefined
 let backdropSession = 0
+let backdropSampling = false
+let captureStatusRequest: Promise<CaptureStatus> | undefined
+let capturePromptShown = false
+let capturePermissionRequested = false
 let compactResizeObserver: ResizeObserver | undefined
 let compactLayoutChapter: ChapterContent | null = null
 let compactLayoutWidth = 0
+let compactLayoutFont = ''
 let lastCompactWheel = -Infinity
 let compactResizeDelta = 0
 let resizingCompact = false
@@ -109,10 +115,17 @@ const readerStyle = computed(() => ({
   '--reader-family': settings.value.face === 'serif' ? 'var(--serif)' : 'var(--sans)',
 }))
 const compactText = computed(() => compactLines.value[compactLineIndex.value]?.text ?? '')
+const compactFontSize = computed(() => {
+  const sampled = backdrop.value?.fontSize
+  // Keep one line within the compact window's fixed height.
+  return typeof sampled === 'number' && Number.isFinite(sampled) && sampled > 0
+    ? Math.max(10, Math.min(24, Math.round(sampled))) : 15
+})
 const compactStyle = computed(() => ({
   ...readerStyle.value,
   '--compact-bg': backdrop.value?.background,
   '--compact-fg': backdrop.value?.foreground,
+  '--compact-font-size': `${compactFontSize.value}px`,
 }))
 const currentBookPercent = computed(() => {
   const count = currentBook.value?.chapterCount ?? 0
@@ -136,6 +149,7 @@ function shortcutTitle(title: string, action: ShortcutAction): string {
 }
 
 const compactHelp = computed(() => [
+  backdrop.value ? '已匹配背景' : captureStatus.value === 'granted' ? '正在获取背景' : '正在使用阅读主题',
   `${keyLabel('previous')} / ${keyLabel('next')} 或滚轮逐行切换`,
   `${keyLabel('resizeNarrower')} / ${keyLabel('resizeWider')} 调整宽度`,
   `${keyLabel('temporaryHide')} 隐藏 ${shortcutSettings.value.temporaryHideSeconds} 秒`,
@@ -421,11 +435,13 @@ function rebuildCompactLines(position = latestPosition, last = false) {
   if (!viewport || !content) return
   const width = Math.floor(viewport.getBoundingClientRect().width)
   if (width <= 0) return
-  if (compactLayoutChapter !== content || compactLayoutWidth !== width) {
-    const { fontStyle, fontWeight, fontSize, fontFamily } = getComputedStyle(viewport)
-    compactLines.value = layoutCompactLines(content.blocks, width, `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily}`)
+  const { fontStyle, fontWeight, fontSize, fontFamily } = getComputedStyle(viewport)
+  const font = `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily}`
+  if (compactLayoutChapter !== content || compactLayoutWidth !== width || compactLayoutFont !== font) {
+    compactLines.value = layoutCompactLines(content.blocks, width, font)
     compactLayoutChapter = content
     compactLayoutWidth = width
+    compactLayoutFont = font
   }
   compactLineIndex.value = last ? Math.max(0, compactLines.value.length - 1)
     : position ? findCompactLine(compactLines.value, position) : 0
@@ -504,32 +520,56 @@ function startCompactResize(event: PointerEvent) {
   edge.addEventListener('lostpointercapture', endResize, { once: true })
 }
 
-async function refreshCaptureStatus() {
-  try {
-    captureStatus.value = await invoke<CaptureStatus>('reader_capture_status')
-  } catch {
-    captureStatus.value = 'unsupported'
-  }
+async function refreshCaptureStatus(fresh = false): Promise<CaptureStatus> {
+  if (fresh && captureStatusRequest) await captureStatusRequest
+  captureStatusRequest ??= invoke<CaptureStatus>('reader_capture_status').catch(() => 'unknown' as const)
+    .then(status => {
+      captureStatus.value = status
+      if (status !== 'granted') {
+        backdrop.value = null
+      } else if (notice.value?.text === captureSetupNotice) {
+        notice.value = null
+      }
+      return status
+    }).finally(() => { captureStatusRequest = undefined })
+  return captureStatusRequest
 }
 
 function stopBackdropSampling() {
   ++backdropSession
+  backdropSampling = false
   window.clearTimeout(backdropTimer)
   backdrop.value = null
 }
 
 function startBackdropSampling() {
-  stopBackdropSampling()
-  if (captureStatus.value !== 'granted') return
-  const session = backdropSession
+  if (backdropSampling || readingMode.value !== 'compact') return
+  backdropSampling = true
+  const session = ++backdropSession
+  let nextPreflight = 0
   const sample = async () => {
-    try {
-      const colors = await invoke<Backdrop | null>('sample_reader_backdrop')
-      if (session === backdropSession && colors) backdrop.value = colors
-    } catch (error) {
-      console.debug('本次悬浮条取色未完成', error)
+    if (performance.now() >= nextPreflight) {
+      await refreshCaptureStatus()
+      nextPreflight = performance.now() + 3600
     }
-    if (session === backdropSession) backdropTimer = window.setTimeout(sample, 850)
+    if (session !== backdropSession) return
+    if (captureStatus.value === 'granted') {
+      try {
+        // The native sample checks whether the compact window is actually visible.
+        const appearance = await invoke<Backdrop | null>('sample_reader_backdrop')
+        const previous = backdrop.value
+        if (session === backdropSession && appearance && captureStatus.value === 'granted' &&
+          (appearance.background !== previous?.background || appearance.foreground !== previous?.foreground ||
+            appearance.fontSize !== previous?.fontSize)) {
+          backdrop.value = appearance
+        }
+      } catch (error) {
+        console.debug('本次悬浮条取色未完成', error)
+      }
+    }
+    if (session === backdropSession) {
+      backdropTimer = window.setTimeout(sample, captureStatus.value === 'granted' ? 850 : 1600)
+    }
   }
   void sample()
 }
@@ -565,32 +605,55 @@ async function changeReaderMode(mode: ReadingMode) {
 }
 
 async function openCompactReader() {
-  if (changingMode.value || capturePromptOpen.value || !chapter.value) return
+  if (changingMode.value || capturePromptOpen.value || requestingCapturePermission.value || !chapter.value) return
   const book = currentBook.value
-  await refreshCaptureStatus()
-  if (currentBook.value?.id !== book?.id || !chapter.value || changingMode.value) return
-  if (captureStatus.value === 'required' && !localStorage.getItem(compactPermissionSeenKey)) {
+  await refreshCaptureStatus(true)
+  if (currentBook.value?.id !== book?.id || !chapter.value || changingMode.value ||
+    capturePromptOpen.value || requestingCapturePermission.value) return
+  if (captureStatus.value === 'required' && !capturePromptShown) {
+    capturePromptShown = true
     capturePromptOpen.value = true
   } else {
     await changeReaderMode('compact')
   }
 }
 
-async function requestCapturePermission() {
+async function requestCapturePermission(): Promise<boolean> {
+  if (requestingCapturePermission.value) return false
+  requestingCapturePermission.value = true
+  capturePromptShown = true
   settingsOpen.value = false
   try {
-    await invoke<boolean>('request_reader_capture_permission')
-    await refreshCaptureStatus()
+    const status = await refreshCaptureStatus(true)
+    if (status === 'granted') return true
+    if (status !== 'required') {
+      throw new Error('无法检查屏幕录制权限。')
+    }
+    if (!capturePermissionRequested) {
+      await invoke<boolean>('request_reader_capture_permission')
+      capturePermissionRequested = true
+      if (await refreshCaptureStatus(true) === 'granted') return true
+    }
+    await invoke('open_reader_capture_settings')
+    if (captureStatus.value === 'granted') return true
+    notify(captureSetupNotice, [
+      '在系统设置中启用「纸间书架」的录屏权限，然后退出并重新打开应用。',
+      '可从「阅读排版」再次打开录屏权限设置。',
+    ], true)
+    return false
   } catch (error) {
-    notify('未能打开随背景配色的授权', [errorText(error)], true)
+    notify('无法打开授权设置', [errorText(error)], true)
+    return false
+  } finally {
+    requestingCapturePermission.value = false
   }
 }
 
 async function confirmCompactReader(authorize: boolean) {
+  const bookId = currentBook.value?.id
   capturePromptOpen.value = false
-  localStorage.setItem(compactPermissionSeenKey, '1')
-  if (authorize) await requestCapturePermission()
-  await changeReaderMode('compact')
+  if (authorize && !await requestCapturePermission()) return
+  if (currentBook.value?.id === bookId) await changeReaderMode('compact')
 }
 
 async function openBook(book: BookSummary) {
@@ -779,9 +842,12 @@ function handleShortcut(action: ShortcutAction): boolean {
       return true
     case 'temporaryHide':
     case 'togglePermanentHide':
-    case 'quit':
       // These shortcuts are handled by the native window.
       return false
+    case 'quit':
+      if (shortcutSettings.value.shortcuts.quit.modifier || !('__TAURI_INTERNALS__' in window)) return false
+      void getCurrentWindow().close().catch(error => notify('无法退出纸间书架', [errorText(error)], true))
+      return true
   }
 }
 
@@ -806,7 +872,7 @@ function keydown(event: KeyboardEvent) {
   const target = event.target instanceof Element ? event.target : null
   const action = shortcutActionForEvent(event, shortcutSettings.value)
   if (target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') &&
-      (action !== 'searchLibrary' || target !== searchBox.value || event.shiftKey)) return
+      (action !== 'searchLibrary' || target !== searchBox.value || !hasModifier || event.shiftKey)) return
   if (action && (!event.repeat || action === 'previous' || action === 'next') && handleShortcut(action)) {
     event.preventDefault()
     return
@@ -820,10 +886,14 @@ function keydown(event: KeyboardEvent) {
 function handleVisibility() {
   if (document.visibilityState === 'hidden') {
     flushPosition()
-    if (readingMode.value === 'compact') stopBackdropSampling()
-  } else if (readingMode.value === 'compact') {
-    startBackdropSampling()
+  } else {
+    recheckCaptureStatus()
   }
+}
+
+function recheckCaptureStatus() {
+  void refreshCaptureStatus(true)
+  startBackdropSampling()
 }
 
 function onResize() {
@@ -843,12 +913,17 @@ watch(compactViewport, viewport => {
   }
 })
 
+watch(compactFontSize, () => {
+  if (readingMode.value === 'compact') rebuildCompactLines()
+}, { flush: 'post' })
+
 onMounted(() => {
   void refreshLibrary()
   void refreshCaptureStatus()
   shortcutSettingsLoad = loadShortcutSettings()
   window.addEventListener('keydown', keydown)
   window.addEventListener('resize', onResize)
+  window.addEventListener('focus', recheckCaptureStatus)
   document.addEventListener('visibilitychange', handleVisibility)
   if ('__TAURI_INTERNALS__' in window) {
     const appWindow = getCurrentWindow()
@@ -874,6 +949,7 @@ onBeforeUnmount(() => {
   window.cancelAnimationFrame(resizeFrame)
   window.removeEventListener('keydown', keydown)
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('focus', recheckCaptureStatus)
   document.removeEventListener('visibilitychange', handleVisibility)
 })
 </script>
@@ -1055,7 +1131,7 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <button v-if="captureStatus === 'required'" type="button" class="capture-settings-button"
-                @click="requestCapturePermission">允许随背景配色</button>
+                :disabled="requestingCapturePermission" @click="requestCapturePermission">录屏权限设置</button>
             </div>
           </div>
           <button class="icon-button shortcut-settings-trigger" type="button" aria-haspopup="dialog" aria-label="快捷键设置"
@@ -1150,13 +1226,14 @@ onBeforeUnmount(() => {
 
     <div v-if="capturePromptOpen" class="dialog-overlay" @click.self="capturePromptOpen = false">
       <section class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="capture-heading">
-        <h2 id="capture-heading">让摸鱼模式随背景配色</h2>
-        <p>随背景配色需要 macOS 的屏幕录制权限。应用仅在本机计算悬浮条背后区域的颜色。你也可以用当前阅读主题直接进入。</p>
+        <h2 id="capture-heading">让悬浮条匹配周围的外观</h2>
+        <p>启用屏幕录制权限后，应用只在本机分析悬浮条背后的底色、文字颜色和字号。</p>
+        <p>在「系统设置」的「隐私与安全性」中打开「屏幕与系统音频录制」，启用「纸间书架」。完成后退出并重新打开应用，再进入摸鱼模式。</p>
         <div class="dialog-actions">
           <button class="secondary-button compact-permission-skip" type="button"
-            @click="confirmCompactReader(false)">不授权进入</button>
+            @click="confirmCompactReader(false)">使用阅读主题</button>
           <button class="primary-button compact-permission-authorize" type="button"
-            @click="confirmCompactReader(true)">授权并进入</button>
+            @click="confirmCompactReader(true)">前往授权</button>
         </div>
       </section>
     </div>
