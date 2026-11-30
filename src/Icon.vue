@@ -23,6 +23,10 @@ defineProps<{ name: string; size?: number }>()
     <template v-else-if="name === 'markAdd'"><path d="M6 20V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v15l-6-4-6 4ZM12 7v6M9 10h6" /></template>
     <template v-else-if="name === 'contents'"><path d="M9 6h11M9 12h11M9 18h11M4 6h.2M4 12h.2M4 18h.2" /></template>
     <template v-else-if="name === 'font'"><path d="m3 18 5.25-12h.5L14 18M5 14h7M20 13v5M20 14c-1.8-2.3-5-.8-5 1.6s2.9 3.4 5 1.4" /></template>
+    <template v-else-if="name === 'keyboard'">
+      <rect x="3" y="5.5" width="18" height="13" rx="2.7" />
+      <path d="M6.5 10h.15m3.55 0h.15m3.55 0h.15m3.55 0h.15m-11.25 4h.15m3.35 0h4m3.35 0h.15" />
+    </template>
     <template v-else-if="name === 'grid'"><rect x="4" y="4" width="6" height="6" rx="1" /><rect x="14" y="4" width="6" height="6" rx="1" /><rect x="4" y="14" width="6" height="6" rx="1" /><rect x="14" y="14" width="6" height="6" rx="1" /></template>
     <template v-else-if="name === 'list'"><path d="M9 6h11M9 12h11M9 18h11M4 6h.2M4 12h.2M4 18h.2" /></template>
     <template v-else-if="name === 'more'"><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></template>

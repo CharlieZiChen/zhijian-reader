@@ -9,6 +9,12 @@ typedef NS_ENUM(int, ReaderMode) {
     ReaderModeCompact = 2,
 };
 
+typedef NS_ENUM(NSInteger, CompactVisibility) {
+    CompactVisible,
+    CompactHiddenTemporarily,
+    CompactHiddenUntilToggled,
+};
+
 typedef void (*SampleCompletion)(void *, int);
 static const CGFloat compactHeight = 30.0;
 static const CGFloat compactMinimumWidth = 220.0;
@@ -26,6 +32,9 @@ static const char readerWindowStateKey = 0;
 @property BOOL normalShadow;
 @property NSRect readerFrame;
 @property NSRect compactFrame;
+@property CompactVisibility compactVisibility;
+@property NSRect hiddenFrame;
+@property (strong, nullable) NSTimer *revealTimer;
 @property NSUInteger modeRevision;
 @property CGDirectDisplayID filterDisplay;
 @property CGWindowID filterWindow;
@@ -103,6 +112,65 @@ static NSRect placeReaderFrame(NSRect frame, NSScreen *fallback, NSSize minimum)
     return NSMakeRect(x, top - height, width, height);
 }
 
+static void cancelCompactReveal(ReaderWindowState *state) {
+    [state.revealTimer invalidate];
+    state.revealTimer = nil;
+}
+
+static void restoreCompactWindow(NSWindow *window, ReaderWindowState *state) {
+    cancelCompactReveal(state);
+    NSRect frame = state.hiddenFrame;
+    NSScreen *screen = screenForFrame(frame, window.screen);
+    if (screen != nil && NSIsEmptyRect(NSIntersectionRect(screen.frame, frame))) {
+        frame = compactFrameOnScreen(frame, screen.visibleFrame);
+    }
+    [window setFrame:frame display:NO];
+    state.compactVisibility = CompactVisible;
+    [window orderFrontRegardless];
+}
+
+void zj_handle_reader_hide_shortcut(void *nativeWindow, int permanent, unsigned int seconds) {
+    NSWindow *window = (__bridge NSWindow *)nativeWindow;
+    ReaderWindowState *state = windowState(window);
+    if (state.mode != ReaderModeCompact) {
+        return;
+    }
+
+    if (state.compactVisibility == CompactHiddenUntilToggled) {
+        if (permanent) {
+            restoreCompactWindow(window, state);
+        }
+        return;
+    }
+
+    if (state.compactVisibility == CompactVisible) {
+        state.hiddenFrame = window.frame;
+        state.modeRevision++;
+        [window orderOut:nil];
+    }
+    cancelCompactReveal(state);
+    if (permanent) {
+        state.compactVisibility = CompactHiddenUntilToggled;
+        return;
+    }
+
+    state.compactVisibility = CompactHiddenTemporarily;
+    __weak NSWindow *weakWindow = window;
+    state.revealTimer = [NSTimer timerWithTimeInterval:(NSTimeInterval)seconds repeats:NO
+                                                block:^(NSTimer *timer) {
+        NSWindow *window = weakWindow;
+        if (window == nil) {
+            return;
+        }
+        ReaderWindowState *state = windowState(window);
+        if (state.mode == ReaderModeCompact && state.compactVisibility == CompactHiddenTemporarily
+            && state.revealTimer == timer) {
+            restoreCompactWindow(window, state);
+        }
+    }];
+    [NSRunLoop.mainRunLoop addTimer:state.revealTimer forMode:NSRunLoopCommonModes];
+}
+
 int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
     NSWindow *window = (__bridge NSWindow *)nativeWindow;
     ReaderWindowState *state = windowState(window);
@@ -114,6 +182,11 @@ int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
     }
 
     NSRect oldFrame = window.frame;
+    BOOL restoreVisibility = state.mode == ReaderModeCompact
+        && state.compactVisibility != CompactVisible;
+    if (restoreVisibility) {
+        oldFrame = state.hiddenFrame;
+    }
     NSScreen *currentScreen = window.screen ?: NSScreen.mainScreen;
     NSWindowStyleMask borderlessStyle = state.normalStyle
         & ~(NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView);
@@ -141,6 +214,8 @@ int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
         NSRect requestedFrame = oldFrame;
         if (state.mode == ReaderModeCompact) {
             state.compactFrame = oldFrame;
+            cancelCompactReveal(state);
+            state.compactVisibility = CompactVisible;
             requestedFrame = placeReaderFrame(state.readerFrame, currentScreen, state.normalMinSize);
             setWindowLimits(window, state.normalMinSize, state.normalMaxSize);
             window.collectionBehavior = state.normalCollectionBehavior;
@@ -153,6 +228,9 @@ int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
     }
     state.mode = requestedMode;
     state.modeRevision++;
+    if (restoreVisibility) {
+        [window orderFrontRegardless];
+    }
     return 0;
 }
 

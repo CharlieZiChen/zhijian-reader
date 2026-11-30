@@ -5,7 +5,12 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import Icon from './Icon.vue'
 import BookCover from './BookCover.vue'
+import ShortcutSettingsDialog from './ShortcutSettings.vue'
 import { compactLinePosition, findCompactLine, layoutCompactLines, type CompactLine } from './compactLines'
+import {
+  defaultShortcutSettings, shortcutActionForEvent, shortcutAriaLabel, shortcutLabel,
+  type ShortcutAction, type ShortcutSettingsData,
+} from './shortcuts'
 import type { Bookmark, BookSummary, ChapterContent, ImportReport, Position, ReaderState } from './types'
 
 type Theme = 'paper' | 'white' | 'night'
@@ -49,6 +54,10 @@ const chapterLoading = ref(false)
 const chapterError = ref('')
 const settings = ref(startupSettings())
 const settingsOpen = ref(false)
+const shortcutSettings = shallowRef(defaultShortcutSettings())
+const shortcutSettingsOpen = ref(false)
+const shortcutSettingsSaving = ref(false)
+const shortcutSettingsError = ref('')
 const sidebarOpen = ref(true)
 const readerTab = ref<'contents' | 'bookmarks'>('contents')
 const readerScroll = ref<HTMLElement | null>(null)
@@ -77,6 +86,8 @@ let lastCompactWheel = -Infinity
 let compactResizeDelta = 0
 let resizingCompact = false
 let closeUnlisten: (() => void) | undefined
+let shortcutSettingsLoad: Promise<void> | undefined
+let shortcutSettingsReturnFocus: HTMLElement | null = null
 let destroyed = false
 let ignoreScrollUntil = 0
 let initialRestore: { position: Position; expires: number } | null = null
@@ -110,6 +121,71 @@ const currentBookPercent = computed(() => {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function keyLabel(action: ShortcutAction): string {
+  return shortcutLabel(shortcutSettings.value.shortcuts[action])
+}
+
+function ariaKeyLabel(action: ShortcutAction): string {
+  return shortcutAriaLabel(shortcutSettings.value.shortcuts[action])
+}
+
+function shortcutTitle(title: string, action: ShortcutAction): string {
+  return `${title}（${keyLabel(action)}）`
+}
+
+const compactHelp = computed(() => [
+  `${keyLabel('previous')} / ${keyLabel('next')} 或滚轮逐行切换`,
+  `${keyLabel('resizeNarrower')} / ${keyLabel('resizeWider')} 调整宽度`,
+  `${keyLabel('temporaryHide')} 隐藏 ${shortcutSettings.value.temporaryHideSeconds} 秒`,
+  `${keyLabel('togglePermanentHide')} 切换隐藏`,
+  `${keyLabel('exitMode')} 返回`,
+].join(' · '))
+
+async function loadShortcutSettings() {
+  try {
+    shortcutSettings.value = await invoke<ShortcutSettingsData>('get_shortcut_settings')
+  } catch (error) {
+    console.error('无法读取快捷键设置', error)
+  }
+}
+
+async function openShortcutSettings() {
+  if (shortcutSettingsOpen.value || changingMode.value) return
+  if (readingMode.value === 'compact') {
+    await changeReaderMode('normal')
+    if (readingMode.value === 'compact') return
+  }
+  await shortcutSettingsLoad
+  if (destroyed || shortcutSettingsOpen.value) return
+  shortcutSettingsReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  settingsOpen.value = false
+  shortcutSettingsError.value = ''
+  shortcutSettingsOpen.value = true
+}
+
+async function closeShortcutSettings() {
+  if (shortcutSettingsSaving.value) return
+  shortcutSettingsOpen.value = false
+  await nextTick()
+  if (shortcutSettingsReturnFocus?.isConnected) shortcutSettingsReturnFocus.focus({ preventScroll: true })
+  else readerScroll.value?.focus({ preventScroll: true })
+  shortcutSettingsReturnFocus = null
+}
+
+async function saveShortcutSettings(candidate: ShortcutSettingsData) {
+  if (shortcutSettingsSaving.value) return
+  shortcutSettingsSaving.value = true
+  shortcutSettingsError.value = ''
+  try {
+    shortcutSettings.value = await invoke<ShortcutSettingsData>('set_shortcut_settings', { settings: candidate })
+  } catch (error) {
+    shortcutSettingsError.value = errorText(error)
+  } finally {
+    shortcutSettingsSaving.value = false
+  }
+  if (!shortcutSettingsError.value) await closeShortcutSettings()
 }
 
 function notify(text: string, details: string[] = [], error = false) {
@@ -651,84 +727,103 @@ function showBookmark(bookmark: Bookmark) {
   }
 }
 
-function keydown(event: KeyboardEvent) {
-  const key = event.key.toLocaleLowerCase()
-  const meta = event.metaKey || event.ctrlKey
-  const target = event.target instanceof Element ? event.target : null
-  if (capturePromptOpen.value) {
-    if (key === 'escape') {
-      event.preventDefault()
-      capturePromptOpen.value = false
-    }
-    return
-  }
-  if (key === 'escape' && readingMode.value !== 'normal') {
-    event.preventDefault()
-    void changeReaderMode('normal')
-    return
-  }
-  if (currentBook.value && meta && event.shiftKey && !event.repeat) {
-    if (key === 'm') {
-      event.preventDefault()
-      if (readingMode.value === 'compact') void changeReaderMode('normal')
+function handleShortcut(action: ShortcutAction): boolean {
+  const mode = readingMode.value
+  const book = currentBook.value
+  switch (action) {
+    case 'importBooks':
+      if (mode === 'compact') return false
+      void importBooks()
+      return true
+    case 'searchLibrary':
+      if (book) return false
+      searchBox.value?.focus()
+      searchBox.value?.select()
+      return true
+    case 'openSettings':
+      void openShortcutSettings()
+      return true
+    case 'addBookmark':
+      if (!book) return false
+      void addBookmark()
+      return true
+    case 'toggleImmersive':
+      if (!book || mode === 'compact') return false
+      void changeReaderMode(mode === 'immersive' ? 'normal' : 'immersive')
+      return true
+    case 'toggleCompact':
+      if (!book) return false
+      if (mode === 'compact') void changeReaderMode('normal')
       else void openCompactReader()
-      return
+      return true
+    case 'previous':
+    case 'next': {
+      if (!book) return false
+      const direction = action === 'previous' ? -1 : 1
+      if (mode === 'compact') stepCompactLine(direction)
+      else if (!chapterLoading.value && !settingsOpen.value && !changingMode.value) {
+        void loadChapter(chapterIndex.value + direction)
+      }
+      return true
     }
-    if (key === 'f' && readingMode.value !== 'compact') {
-      event.preventDefault()
-      void changeReaderMode(readingMode.value === 'immersive' ? 'normal' : 'immersive')
-      return
-    }
+    case 'resizeNarrower':
+    case 'resizeWider':
+      if (mode !== 'compact') return false
+      void resizeCompactWindow(action === 'resizeNarrower' ? -72 : 72)
+      return true
+    case 'exitMode':
+      if (mode !== 'normal') void changeReaderMode('normal')
+      else if (book) closeReader()
+      else if (query.value) query.value = ''
+      else return false
+      return true
+    case 'temporaryHide':
+    case 'togglePermanentHide':
+    case 'quit':
+      // These shortcuts are handled by the native window.
+      return false
   }
-  if (readingMode.value === 'compact') {
-    if (meta && !event.repeat) {
-      if (key === 'b') {
-        event.preventDefault()
-        void addBookmark()
-      } else if (key === '=' || key === '+' || key === '-') {
-        event.preventDefault()
-        void resizeCompactWindow(key === '-' ? -72 : 72)
-      }
-    } else if (!meta && !event.altKey) {
-      if (['arrowleft', 'arrowup', 'pageup'].includes(key)) {
-        event.preventDefault()
-        stepCompactLine(-1)
-      } else if (['arrowright', 'arrowdown', 'pagedown'].includes(key)) {
-        event.preventDefault()
-        stepCompactLine(1)
-      }
+}
+
+function keydown(event: KeyboardEvent) {
+  if (shortcutSettingsOpen.value || event.defaultPrevented || event.isComposing) return
+  const hasModifier = event.metaKey || event.ctrlKey || event.altKey || event.shiftKey
+  const escape = event.code === 'Escape' && !hasModifier
+  if (capturePromptOpen.value || confirmBook.value) {
+    if (escape) {
+      event.preventDefault()
+      if (capturePromptOpen.value) capturePromptOpen.value = false
+      else if (!deleting.value) confirmBook.value = null
     }
     return
   }
-  if (meta && key === 'o' && !event.repeat) {
+  if (escape && (bookMenu.value || settingsOpen.value)) {
     event.preventDefault()
-    void importBooks()
-  } else if (meta && key === 'f' && !currentBook.value) {
+    if (bookMenu.value) bookMenu.value = ''
+    else settingsOpen.value = false
+    return
+  }
+  const target = event.target instanceof Element ? event.target : null
+  const action = shortcutActionForEvent(event, shortcutSettings.value)
+  if (target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') &&
+      (action !== 'searchLibrary' || target !== searchBox.value || event.shiftKey)) return
+  if (action && (!event.repeat || action === 'previous' || action === 'next') && handleShortcut(action)) {
     event.preventDefault()
-    searchBox.value?.focus()
-    searchBox.value?.select()
-  } else if (meta && key === 'b' && currentBook.value && !event.repeat) {
-    event.preventDefault()
-    void addBookmark()
-  } else if (key === 'escape') {
-    if (confirmBook.value && !deleting.value) confirmBook.value = null
-    else if (bookMenu.value) bookMenu.value = ''
-    else if (settingsOpen.value) settingsOpen.value = false
-    else if (currentBook.value) closeReader()
-    else if (query.value) query.value = ''
-  } else if (currentBook.value && !meta && !settingsOpen.value && !event.altKey &&
-      !target?.closest('input, textarea, select, button, [contenteditable]')) {
-    if (key === 'arrowleft' || key === 'arrowright') {
-      event.preventDefault()
-      void loadChapter(chapterIndex.value + (key === 'arrowleft' ? -1 : 1))
-    } else if (['arrowdown', 'arrowup', 'pageup', 'pagedown', 'home', 'end', ' '].includes(key)) {
-      noteUserScrollIntent()
-    }
+    return
+  }
+  if (currentBook.value && readingMode.value !== 'compact' && !hasModifier && !settingsOpen.value &&
+      !target?.closest('button') && ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown', 'Home', 'End', 'Space'].includes(event.code)) {
+    noteUserScrollIntent()
   }
 }
 
 function handleVisibility() {
-  if (document.visibilityState === 'hidden') flushPosition()
+  if (document.visibilityState === 'hidden') {
+    flushPosition()
+    if (readingMode.value === 'compact') stopBackdropSampling()
+  } else if (readingMode.value === 'compact') {
+    startBackdropSampling()
+  }
 }
 
 function onResize() {
@@ -751,6 +846,7 @@ watch(compactViewport, viewport => {
 onMounted(() => {
   void refreshLibrary()
   void refreshCaptureStatus()
+  shortcutSettingsLoad = loadShortcutSettings()
   window.addEventListener('keydown', keydown)
   window.addEventListener('resize', onResize)
   document.addEventListener('visibilitychange', handleVisibility)
@@ -794,11 +890,18 @@ onBeforeUnmount(() => {
         <div class="header-actions">
           <label class="search-field">
             <Icon name="search" :size="16" />
-            <input ref="searchBox" v-model="query" type="search" placeholder="搜索书名或作者" aria-label="搜索书架" />
-            <kbd v-if="!query">⌘ F</kbd>
+            <input ref="searchBox" v-model="query" type="search" placeholder="搜索书名或作者" aria-label="搜索书架"
+              :aria-keyshortcuts="ariaKeyLabel('searchLibrary')" />
+            <kbd v-if="!query">{{ keyLabel('searchLibrary') }}</kbd>
           </label>
-          <button class="primary-button" type="button" :disabled="importing" title="⌘O" @click="importBooks()">
+          <button class="primary-button" type="button" :disabled="importing" :title="shortcutTitle('导入书籍', 'importBooks')"
+            :aria-keyshortcuts="ariaKeyLabel('importBooks')" @click="importBooks()">
             <Icon name="plus" :size="16" />{{ importing ? '正在导入' : '导入书籍' }}
+          </button>
+          <button class="icon-button shortcut-settings-trigger" type="button" aria-haspopup="dialog" aria-label="快捷键设置"
+            :title="shortcutTitle('快捷键设置', 'openSettings')" :aria-keyshortcuts="ariaKeyLabel('openSettings')"
+            @click="openShortcutSettings">
+            <Icon name="keyboard" :size="20" />
           </button>
         </div>
       </header>
@@ -883,8 +986,7 @@ onBeforeUnmount(() => {
 
     <main v-else-if="readingMode === 'compact'" class="compact-reader" :style="compactStyle"
       aria-label="摸鱼模式" @mousedown.prevent="dragCompactWindow" @wheel="onCompactWheel">
-      <div ref="compactViewport" class="compact-text" tabindex="0" aria-live="polite"
-        title="方向键或滚轮逐行切换 · ⌘+/− 调整宽度 · Esc 返回">
+      <div ref="compactViewport" class="compact-text" tabindex="0" aria-live="polite" :title="compactHelp">
         {{ chapterLoading ? '正在打开章节…' : chapterError ? '无法打开章节' : compactText || '本章没有可显示的文字' }}
       </div>
       <div class="compact-resize-edge" aria-hidden="true" title="拖动调整宽度"
@@ -893,22 +995,27 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <header v-if="readingMode === 'normal'" class="app-bar reader-bar">
-        <button type="button" class="reader-back" @click="closeReader"><Icon name="back" :size="18" /> 书架</button>
+        <button type="button" class="reader-back" :title="shortcutTitle('返回书架', 'exitMode')"
+          :aria-keyshortcuts="ariaKeyLabel('exitMode')" @click="closeReader">
+          <Icon name="back" :size="18" /> 书架
+        </button>
         <div class="current-title" :title="currentBook.title">{{ currentBook.title }}</div>
         <div class="header-actions reader-toolbar">
           <button class="icon-button" type="button" aria-label="切换目录侧栏" title="目录与书签"
             :aria-pressed="sidebarOpen" @click="sidebarOpen = !sidebarOpen; onResize()"><Icon name="contents" :size="19" /></button>
-          <button class="icon-button" type="button" aria-label="添加书签" title="添加书签 ⌘B"
-            :disabled="!chapter || bookmarkBusy" @click="addBookmark"><Icon name="markAdd" :size="20" /></button>
-          <button class="icon-button" type="button" aria-label="沉浸阅读" title="沉浸阅读 ⌘⇧F"
-            :disabled="!chapter || changingMode" @click="changeReaderMode('immersive')">
+          <button class="icon-button" type="button" aria-label="添加书签" :title="shortcutTitle('添加书签', 'addBookmark')"
+            :aria-keyshortcuts="ariaKeyLabel('addBookmark')" :disabled="!chapter || bookmarkBusy"
+            @click="addBookmark"><Icon name="markAdd" :size="20" /></button>
+          <button class="icon-button" type="button" aria-label="沉浸阅读" :title="shortcutTitle('沉浸阅读', 'toggleImmersive')"
+            :aria-keyshortcuts="ariaKeyLabel('toggleImmersive')" :disabled="!chapter || changingMode"
+            @click="changeReaderMode('immersive')">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5" />
             </svg>
           </button>
-          <button class="icon-button" type="button" aria-label="摸鱼模式" title="摸鱼模式 ⌘⇧M"
-            :disabled="!chapter || changingMode" @click="openCompactReader">
+          <button class="icon-button" type="button" aria-label="摸鱼模式" :title="shortcutTitle('摸鱼模式', 'toggleCompact')"
+            :aria-keyshortcuts="ariaKeyLabel('toggleCompact')" :disabled="!chapter || changingMode" @click="openCompactReader">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="3.5" y="7.5" width="17" height="9" rx="2.5" />
@@ -951,6 +1058,11 @@ onBeforeUnmount(() => {
                 @click="requestCapturePermission">允许随背景配色</button>
             </div>
           </div>
+          <button class="icon-button shortcut-settings-trigger" type="button" aria-haspopup="dialog" aria-label="快捷键设置"
+            :title="shortcutTitle('快捷键设置', 'openSettings')" :aria-keyshortcuts="ariaKeyLabel('openSettings')"
+            @click="openShortcutSettings">
+            <Icon name="keyboard" :size="20" />
+          </button>
         </div>
       </header>
 
@@ -973,7 +1085,7 @@ onBeforeUnmount(() => {
             </button>
           </nav>
           <div v-else class="reader-navigation bookmark-navigation">
-            <p v-if="!readingState.bookmarks.length" class="no-bookmarks">按 ⌘B 标记当前位置。</p>
+            <p v-if="!readingState.bookmarks.length" class="no-bookmarks">按 {{ keyLabel('addBookmark') }} 标记当前位置。</p>
             <div v-for="mark in readingState.bookmarks" :key="mark.id" class="bookmark-item">
               <button type="button" class="bookmark-link" @click="showBookmark(mark)">
                 <Icon name="bookmark" :size="16" />
@@ -1024,9 +1136,11 @@ onBeforeUnmount(() => {
               <span>{{ currentBookPercent }}%</span>
             </div>
             <div class="chapter-controls">
-              <button class="icon-button" type="button" title="上一章 ←" aria-label="上一章" :disabled="chapterIndex === 0 || chapterLoading"
+              <button class="icon-button" type="button" :title="shortcutTitle('上一章', 'previous')" aria-label="上一章"
+                :aria-keyshortcuts="ariaKeyLabel('previous')" :disabled="chapterIndex === 0 || chapterLoading"
                 @click="loadChapter(chapterIndex - 1)"><Icon name="left" :size="16" /></button>
-              <button class="icon-button" type="button" title="下一章 →" aria-label="下一章" :disabled="chapterIndex + 1 >= currentBook.chapterCount || chapterLoading"
+              <button class="icon-button" type="button" :title="shortcutTitle('下一章', 'next')" aria-label="下一章"
+                :aria-keyshortcuts="ariaKeyLabel('next')" :disabled="chapterIndex + 1 >= currentBook.chapterCount || chapterLoading"
                 @click="loadChapter(chapterIndex + 1)"><Icon name="right" :size="16" /></button>
             </div>
           </footer>
@@ -1058,7 +1172,10 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
-    <aside v-if="notice && readingMode === 'normal'" class="toast" :class="{ 'toast-error': notice.error }"
+    <ShortcutSettingsDialog v-if="shortcutSettingsOpen" :settings="shortcutSettings" :saving="shortcutSettingsSaving"
+      :error="shortcutSettingsError" @save="saveShortcutSettings" @close="closeShortcutSettings" />
+
+    <aside v-if="notice && (readingMode === 'normal' || (readingMode === 'immersive' && notice.error))" class="toast" :class="{ 'toast-error': notice.error }"
       :role="notice.error ? 'alert' : 'status'">
       <Icon :name="notice.error ? 'alert' : 'check'" :size="20" />
       <div><strong>{{ notice.text }}</strong>

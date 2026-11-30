@@ -1,9 +1,11 @@
 mod library;
 mod reader;
+mod reader_shortcuts;
 mod window_modes;
 
 use library::{BookSummary, Bookmark, ImportReport, Library, Position, ReaderState};
 use reader::ChapterContent;
+use reader_shortcuts::{QuitMenu, ReaderShortcuts};
 use tauri::menu::{Menu, MenuItem, MenuItemKind};
 use tauri::{Manager, State};
 
@@ -95,6 +97,7 @@ async fn remove_book(library: State<'_, Library>, book_id: String) -> Result<(),
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .menu(|app| {
             let menu = Menu::default(app)?;
             if let Some(MenuItemKind::Submenu(application)) = menu.items()?.into_iter().next() {
@@ -102,13 +105,10 @@ pub fn run() {
                 if let Some(quit) = application.items()?.last() {
                     application.remove(quit)?;
                 }
-                application.append(&MenuItem::with_id(
-                    app,
-                    QUIT_MENU_ID,
-                    "退出纸间书架",
-                    true,
-                    Some("CmdOrCtrl+Q"),
-                )?)?;
+                let item =
+                    MenuItem::with_id(app, QUIT_MENU_ID, "退出纸间书架", true, None::<&str>)?;
+                application.append(&item)?;
+                app.manage(QuitMenu(item));
             }
             Ok(menu)
         })
@@ -124,7 +124,16 @@ pub fn run() {
         .setup(|app| {
             let directory = app.path().app_data_dir()?.join("library");
             app.manage(Library::open(directory)?);
+            let shortcuts =
+                ReaderShortcuts::open(app.path().app_config_dir()?.join("shortcuts.json"));
+            shortcuts.install_quit_binding(app.handle())?;
+            app.manage(shortcuts);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                reader_shortcuts::release_shortcuts(window.app_handle().clone());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             list_books,
@@ -135,6 +144,9 @@ pub fn run() {
             add_bookmark,
             remove_bookmark,
             remove_book,
+            reader_shortcuts::get_shortcut_settings,
+            reader_shortcuts::set_shortcut_settings,
+            reader_shortcuts::set_shortcut_editor_active,
             window_modes::set_reader_window_mode,
             window_modes::resize_compact_window,
             window_modes::sample_reader_backdrop,

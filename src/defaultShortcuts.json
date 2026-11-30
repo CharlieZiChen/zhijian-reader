@@ -1,0 +1,19 @@
+{
+  "shortcuts": {
+    "importBooks": { "modifier": "meta", "key": "KeyO" },
+    "searchLibrary": { "modifier": "meta", "key": "KeyF" },
+    "openSettings": { "modifier": "meta", "key": "Comma" },
+    "addBookmark": { "modifier": "meta", "key": "KeyB" },
+    "toggleImmersive": { "modifier": "alt", "key": "KeyF" },
+    "toggleCompact": { "modifier": "alt", "key": "KeyM" },
+    "previous": { "modifier": "alt", "key": "ArrowLeft" },
+    "next": { "modifier": "alt", "key": "ArrowRight" },
+    "resizeNarrower": { "modifier": "meta", "key": "Minus" },
+    "resizeWider": { "modifier": "meta", "key": "Equal" },
+    "exitMode": { "modifier": "alt", "key": "Escape" },
+    "temporaryHide": { "modifier": "alt", "key": "Digit1" },
+    "togglePermanentHide": { "modifier": "alt", "key": "Digit2" },
+    "quit": { "modifier": "meta", "key": "KeyQ" }
+  },
+  "temporaryHideSeconds": 10
+}

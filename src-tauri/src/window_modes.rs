@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
-use tauri::WebviewWindow;
+use tauri::{Manager, WebviewWindow};
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 #[repr(i32)]
 pub enum ReaderWindowMode {
@@ -29,7 +29,15 @@ pub async fn set_reader_window_mode(
     window: WebviewWindow,
     mode: ReaderWindowMode,
 ) -> Result<(), String> {
-    platform::set_mode(window, mode).await
+    let app = window.app_handle().clone();
+    crate::reader_shortcuts::set_compact_mode(app, mode == ReaderWindowMode::Compact, move || {
+        platform::set_mode(window, mode)
+    })
+    .await
+}
+
+pub(crate) fn run_hide_action(window: WebviewWindow, permanent: bool, seconds: u32) {
+    platform::run_hide_action(window, permanent, seconds);
 }
 
 #[tauri::command]
@@ -94,6 +102,7 @@ mod platform {
     extern "C" {
         fn zj_set_reader_window_mode(window: *mut c_void, mode: i32) -> i32;
         fn zj_resize_compact_window(window: *mut c_void, delta: f64) -> i32;
+        fn zj_handle_reader_hide_shortcut(window: *mut c_void, permanent: i32, seconds: u32);
         fn zj_reader_capture_status() -> i32;
         fn zj_request_reader_capture_permission() -> i32;
         fn zj_sample_reader_backdrop(
@@ -113,7 +122,7 @@ mod platform {
         }
     }
 
-    async fn on_main<T, F>(window: WebviewWindow, operation: F) -> Result<T, String>
+    fn on_main_blocking<T, F>(window: WebviewWindow, operation: F) -> Result<T, String>
     where
         T: Send + 'static,
         F: FnOnce(WebviewWindow) -> Result<T, String> + Send + 'static,
@@ -125,10 +134,19 @@ mod platform {
                 let _ = send.send(operation(context));
             })
             .map_err(|error| format!("无法访问阅读窗口：{error}"))?;
-        tauri::async_runtime::spawn_blocking(move || receive.recv())
+        receive
+            .recv()
+            .map_err(|error| format!("无法访问阅读窗口：{error}"))?
+    }
+
+    async fn on_main<T, F>(window: WebviewWindow, operation: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(WebviewWindow) -> Result<T, String> + Send + 'static,
+    {
+        tauri::async_runtime::spawn_blocking(move || on_main_blocking(window, operation))
             .await
             .map_err(|error| format!("阅读窗口操作失败：{error}"))?
-            .map_err(|error| format!("无法访问阅读窗口：{error}"))?
     }
 
     fn native_window(window: &WebviewWindow) -> Result<*mut c_void, String> {
@@ -137,13 +155,21 @@ mod platform {
             .map_err(|error| format!("无法访问阅读窗口：{error}"))
     }
 
-    pub async fn set_mode(window: WebviewWindow, mode: ReaderWindowMode) -> Result<(), String> {
-        on_main(window, move |window| {
+    pub fn set_mode(window: WebviewWindow, mode: ReaderWindowMode) -> Result<(), String> {
+        on_main_blocking(window, move |window| {
             let native = native_window(&window)?;
             // AppKit changes must run on the main thread with a live NSWindow.
             window_result(unsafe { zj_set_reader_window_mode(native, mode as i32) })
         })
-        .await
+    }
+
+    pub fn run_hide_action(window: WebviewWindow, permanent: bool, seconds: u32) {
+        let context = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(native) = native_window(&context) {
+                unsafe { zj_handle_reader_hide_shortcut(native, i32::from(permanent), seconds) };
+            }
+        });
     }
 
     pub async fn resize(window: WebviewWindow, delta: f64) -> Result<(), String> {
@@ -202,9 +228,11 @@ mod platform {
     use super::{ReaderBackdrop, ReaderCaptureStatus, ReaderWindowMode};
     use tauri::WebviewWindow;
 
-    pub async fn set_mode(_: WebviewWindow, _: ReaderWindowMode) -> Result<(), String> {
+    pub fn set_mode(_: WebviewWindow, _: ReaderWindowMode) -> Result<(), String> {
         Err("该阅读窗口模式需要 macOS。".into())
     }
+
+    pub fn run_hide_action(_: WebviewWindow, _: bool, _: u32) {}
 
     pub async fn resize(_: WebviewWindow, _: f64) -> Result<(), String> {
         Err("该阅读窗口模式需要 macOS。".into())
