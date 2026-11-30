@@ -1,0 +1,33 @@
+[package]
+name = "zhijian-reader"
+version = "0.2.0"
+description = "纸间书架，本地电子书阅读器"
+edition = "2021"
+
+[lib]
+name = "zhijian_lib"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+base64 = "0.22"
+encoding_rs = "0.8"
+regex = "1"
+roxmltree = "0.20"
+scraper = { version = "0.24", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+strip = true
+incremental = false

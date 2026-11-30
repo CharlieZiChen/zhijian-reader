@@ -1,0 +1,62 @@
+# 纸间书架
+
+纸间书架是一个 macOS 本地电子书阅读器。把 TXT 和 EPUB 导入书架，即可离线阅读、保存书签和续读。
+
+## 功能
+
+- **本地书架** · 批量导入书籍，在封面和列表视图之间切换，按书名或作者搜索。应用会保存一份书籍副本，移动原始文件后仍可阅读。
+- **格式支持** · TXT 支持 UTF-8、带 BOM 的 UTF-16 和 GB18030。应用会尝试识别常见的中英文章节标题。无 DRM 的 EPUB 2/3 可显示目录、封面和书内插图。
+- **书签和续读** · 应用自动保存阅读位置。重新打开时可从「最近阅读」继续，也可以用书签回到指定位置。
+- **阅读排版** · 可调整字号、切换衬线或无衬线字体，并选择纸色、白色或夜间主题。
+- **沉浸阅读** · 隐藏标题栏、侧栏和上下工具栏，只显示正文。
+- **摸鱼模式** · 把正文变成可拖动、可调宽度的置顶单行悬浮条。用方向键或滚轮手动逐行阅读。支持随背景取色和自动选择黑字或白字。
+
+## 下载和安装
+
+当前 Release 适用于搭载 **Apple 芯片（arm64）** 的 Mac，应用要求 **macOS 13 或更高版本**。悬浮条随背景取色要求 **macOS 14 或更高版本**。
+
+1. 从 Release 下载 `Zhijian-Reader-v0.2.0-macos-arm64.zip` 并解压。
+2. 将 `纸间书架.app` 拖入「应用程序」，然后打开。安装后也可从启动台搜索「纸间书架」。
+
+[下载 v0.2.0（Apple 芯片版）](https://github.com/charliezichen/zhijian-reader/releases/download/v0.2.0/Zhijian-Reader-v0.2.0-macos-arm64.zip) · [所有版本](https://github.com/charliezichen/zhijian-reader/releases)
+
+此安装包使用临时签名（ad hoc），尚未经过 Apple 公证。macOS 可能在首次打开时提示安全检查。遇到提示时，请先确认下载来源和文件完整性，再按 Apple 的说明处理。 [Apple 支持 · 在 Mac 上安全地打开 App](https://support.apple.com/zh-cn/102445)
+
+## 快捷键
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `⌘O` | 导入书籍 |
+| `⌘F` | 搜索本地书架 |
+| `⌘B` | 添加书签 |
+| `⌘⇧F` | 切换沉浸阅读 |
+| `⌘⇧M` | 切换摸鱼模式 |
+| `←`、`→` | 常规阅读时切换章节，摸鱼模式下逐行切换 |
+| `⌘+`、`⌘−` | 在摸鱼模式下调整悬浮条宽度 |
+| `Esc` | 退出沉浸阅读或摸鱼模式 |
+
+## 本地数据和取色权限
+
+书籍副本、书签和进度保存在 `~/Library/Application Support/local.codex.zhijian-reader/library`。阅读功能可离线使用。需要备份时可复制整个 `library` 目录。
+
+屏幕录制权限只用于摸鱼模式的随背景配色。授权后，应用在本机采样悬浮条背后的显示区域，计算配色后释放图像数据。你也可以跳过授权，继续使用当前阅读主题。
+
+## 从源码构建
+
+项目使用 Vue 3、TypeScript、Tauri 2 和 Rust。在 Mac 上准备 Node.js 24、npm、Rust stable 和 Xcode Command Line Tools。构建取色功能需要包含 ScreenCaptureKit 截图接口的 macOS SDK，使用 macOS 15.2 SDK 构建已验证。 [Tauri macOS 开发环境](https://v2.tauri.app/start/prerequisites/#macos)
+
+```bash
+npm ci
+npm run tauri dev
+npm run tauri build -- --bundles app
+```
+
+默认的 `.app` 输出目录为 `src-tauri/target/release/bundle/macos/`。
+
+## 免责声明
+
+- 本项目为独立开发的本地阅读器。书架和阅读界面的设计参考 Wenku8 Flutter。 [Wenku8 Flutter](https://github.com/mikufoxxx/Wenku8_Flutter)
+- 书籍由读者自行导入。书籍及其插图、字体和封面的权利归相应权利人所有。请仅导入你有权使用的文件，并遵守相关法律与授权约定。
+- 软件按现状提供。阅读效果和兼容性取决于文件结构与系统版本。请保留原始电子书，定期备份重要书签和阅读进度。
+
+第三方组件按各自的许可证提供。[第三方许可与源代码链接](THIRD_PARTY_NOTICES.txt) 随发行包提供。
