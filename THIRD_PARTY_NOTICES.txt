@@ -1,4 +1,4 @@
-纸间书架 0.3.2 · 第三方许可声明
+纸间书架 0.3.3 · 第三方许可声明
 本文件记录 Apple Silicon macOS 构建选用的 Rust 常规依赖与 npm 生产依赖。
 组件遵守各自的上游许可。以下编号指向保留的上游许可与版权声明原文。
 版本锁定在 src-tauri/Cargo.lock 与 package-lock.json。

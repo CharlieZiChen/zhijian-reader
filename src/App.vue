@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import Icon from './Icon.vue'
@@ -9,7 +10,7 @@ import ShortcutSettingsDialog from './ShortcutSettings.vue'
 import { compactLinePosition, findCompactLine, layoutCompactLines, type CompactLine } from './compactLines'
 import {
   defaultShortcutSettings, shortcutActionForEvent, shortcutAriaLabel, shortcutLabel,
-  type ShortcutAction, type ShortcutSettingsData,
+  type ShortcutAction, type ShortcutBinding, type ShortcutConflict, type ShortcutSettingsData,
 } from './shortcuts'
 import type { Bookmark, BookSummary, ChapterContent, ImportReport, Position, ReaderState } from './types'
 
@@ -19,6 +20,12 @@ type CaptureStatus = 'granted' | 'required' | 'unsupported' | 'unknown'
 type Backdrop = { background: string; foreground: string; fontSize?: number | null }
 type ReaderTextRun = { node: Text; offset: number }
 type ReaderSettings = { size: number; lineHeight: number; theme: Theme; face: 'serif' | 'sans' }
+type NativeShortcutStatus = {
+  registered: ShortcutAction[]
+  conflicts: ShortcutConflict[]
+  compatibilityBindings: Partial<Record<ShortcutAction, ShortcutBinding>>
+}
+type ShortcutInterface = 'importBooks' | 'searchLibrary' | 'openSettings'
 const defaultSettings: ReaderSettings = { size: 21, lineHeight: 1.9, theme: 'paper', face: 'serif' }
 const captureSetupNotice = '当前应用尚未获得录屏权限'
 
@@ -58,6 +65,9 @@ const shortcutSettings = shallowRef(defaultShortcutSettings())
 const shortcutSettingsOpen = ref(false)
 const shortcutSettingsSaving = ref(false)
 const shortcutSettingsError = ref('')
+const shortcutConflicts = shallowRef<ShortcutConflict[]>([])
+const registeredShortcuts = shallowRef(new Set<ShortcutAction>())
+const compatibilityBindings = shallowRef<NativeShortcutStatus['compatibilityBindings']>({})
 const sidebarOpen = ref(true)
 const readerTab = ref<'contents' | 'bookmarks'>('contents')
 const readerScroll = ref<HTMLElement | null>(null)
@@ -92,6 +102,11 @@ let lastCompactWheel = -Infinity
 let compactResizeDelta = 0
 let resizingCompact = false
 let closeUnlisten: (() => void) | undefined
+let nativeShortcutUnlisteners: UnlistenFn[] = []
+let shortcutContextQueue = Promise.resolve()
+let globalShortcutQueue = Promise.resolve()
+let nativeShortcutsReady = false
+let shortcutContextHasBook: boolean | undefined
 let shortcutSettingsLoad: Promise<void> | undefined
 let shortcutSettingsReturnFocus: HTMLElement | null = null
 let destroyed = false
@@ -136,8 +151,9 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function keyLabel(action: ShortcutAction): string {
-  return shortcutLabel(shortcutSettings.value.shortcuts[action])
+function keyLabel(action: ShortcutAction, background = false): string {
+  const alternate = background ? compatibilityBindings.value[action] : undefined
+  return shortcutLabel(alternate ?? shortcutSettings.value.shortcuts[action])
 }
 
 function ariaKeyLabel(action: ShortcutAction): string {
@@ -150,11 +166,11 @@ function shortcutTitle(title: string, action: ShortcutAction): string {
 
 const compactHelp = computed(() => [
   backdrop.value ? '已匹配背景' : captureStatus.value === 'granted' ? '正在获取背景' : '正在使用阅读主题',
-  `${keyLabel('previous')} / ${keyLabel('next')} 或滚轮逐行切换`,
+  `${keyLabel('previous', true)} / ${keyLabel('next', true)} 或滚轮逐行切换`,
   `${keyLabel('resizeNarrower')} / ${keyLabel('resizeWider')} 调整宽度`,
-  `${keyLabel('temporaryHide')} 隐藏 ${shortcutSettings.value.temporaryHideSeconds} 秒`,
-  `${keyLabel('togglePermanentHide')} 切换隐藏`,
-  `${keyLabel('exitMode')} 返回`,
+  `${keyLabel('temporaryHide', true)} 隐藏 ${shortcutSettings.value.temporaryHideSeconds} 秒`,
+  `${keyLabel('togglePermanentHide', true)} 切换隐藏`,
+  `${keyLabel('exitMode', true)} 返回`,
 ].join(' · '))
 
 async function loadShortcutSettings() {
@@ -200,6 +216,43 @@ async function saveShortcutSettings(candidate: ShortcutSettingsData) {
     shortcutSettingsSaving.value = false
   }
   if (!shortcutSettingsError.value) await closeShortcutSettings()
+}
+
+function syncNativeShortcutContext() {
+  if (!nativeShortcutsReady) return
+  shortcutContextQueue = shortcutContextQueue.then(async () => {
+    const hasBook = currentBook.value !== null
+    if (destroyed || hasBook === shortcutContextHasBook) return
+    await invoke<NativeShortcutStatus>('set_reader_shortcut_context', { hasBook })
+    shortcutContextHasBook = hasBook
+  }).catch(error => console.error('无法更新全局快捷键的阅读状态', error))
+}
+
+async function startNativeShortcuts() {
+  const unlisteners: UnlistenFn[] = []
+  try {
+    unlisteners.push(await listen<NativeShortcutStatus>('reader-shortcut-status', ({ payload }) => {
+      if (destroyed) return
+      registeredShortcuts.value = new Set(payload.registered)
+      compatibilityBindings.value = payload.compatibilityBindings ?? {}
+      if (!shortcutSettingsOpen.value || payload.conflicts.length) {
+        shortcutConflicts.value = payload.conflicts
+      }
+    }, { target: 'main' }))
+    unlisteners.push(await listen<ShortcutAction>('reader-shortcut', ({ payload }) => {
+      globalShortcutQueue = globalShortcutQueue.then(() => dispatchNativeShortcut(payload))
+        .catch(error => console.error('无法执行全局快捷键', error))
+    }, { target: 'main' }))
+    if (!destroyed) {
+      nativeShortcutUnlisteners = unlisteners
+      nativeShortcutsReady = true
+      syncNativeShortcutContext()
+      return
+    }
+  } catch (error) {
+    console.error('无法监听全局快捷键', error)
+  }
+  unlisteners.forEach(unlisten => unlisten())
 }
 
 function notify(text: string, details: string[] = [], error = false) {
@@ -455,7 +508,7 @@ function selectCompactLine(index: number) {
   schedulePositionSave()
 }
 
-function stepCompactLine(direction: -1 | 1) {
+function stepCompactLine(direction: -1 | 1, focusContent = true) {
   const book = currentBook.value
   if (!book || changingMode.value || chapterLoading.value) return
   const index = compactLineIndex.value + direction
@@ -465,7 +518,7 @@ function stepCompactLine(direction: -1 | 1) {
   }
   const nextChapter = chapterIndex.value + direction
   if (nextChapter >= 0 && nextChapter < book.chapterCount) {
-    void loadChapter(nextChapter, undefined, direction < 0)
+    void loadChapter(nextChapter, undefined, direction < 0, focusContent)
   }
 }
 
@@ -574,7 +627,7 @@ function startBackdropSampling() {
   void sample()
 }
 
-async function changeReaderMode(mode: ReadingMode) {
+async function changeReaderMode(mode: ReadingMode, focusContent = true) {
   if (mode === readingMode.value || changingMode.value || !currentBook.value) return
   if (mode !== 'normal' && !chapter.value) return
   const position = mode === 'compact' ? measurePosition(true) ?? latestPosition : latestPosition ?? measurePosition()
@@ -590,12 +643,12 @@ async function changeReaderMode(mode: ReadingMode) {
     if (mode === 'compact') {
       lastCompactWheel = -Infinity
       rebuildCompactLines(position)
-      compactViewport.value?.focus({ preventScroll: true })
+      if (focusContent) compactViewport.value?.focus({ preventScroll: true })
       startBackdropSampling()
     } else {
       stopBackdropSampling()
       if (position && position.chapterIndex === chapterIndex.value) scrollToPosition(position)
-      readerScroll.value?.focus({ preventScroll: true })
+      if (focusContent) readerScroll.value?.focus({ preventScroll: true })
     }
   } catch (error) {
     notify('无法切换阅读模式', [errorText(error)], true)
@@ -604,17 +657,17 @@ async function changeReaderMode(mode: ReadingMode) {
   }
 }
 
-async function openCompactReader() {
+async function openCompactReader(focusContent = true) {
   if (changingMode.value || capturePromptOpen.value || requestingCapturePermission.value || !chapter.value) return
   const book = currentBook.value
   await refreshCaptureStatus(true)
   if (currentBook.value?.id !== book?.id || !chapter.value || changingMode.value ||
     capturePromptOpen.value || requestingCapturePermission.value) return
-  if (captureStatus.value === 'required' && !capturePromptShown) {
+  if (captureStatus.value === 'required' && !capturePromptShown && (focusContent || document.hasFocus())) {
     capturePromptShown = true
     capturePromptOpen.value = true
   } else {
-    await changeReaderMode('compact')
+    await changeReaderMode('compact', focusContent)
   }
 }
 
@@ -679,7 +732,7 @@ async function openBook(book: BookSummary) {
   }
 }
 
-async function loadChapter(index: number, anchor?: Position, compactLastLine = false) {
+async function loadChapter(index: number, anchor?: Position, compactLastLine = false, focusContent = true) {
   const book = currentBook.value
   if (!book || index < 0 || index >= book.chapterCount) return
   flushPosition()
@@ -705,11 +758,11 @@ async function loadChapter(index: number, anchor?: Position, compactLastLine = f
       latestPosition = position
       rebuildCompactLines(position, compactLastLine)
       selectCompactLine(compactLineIndex.value)
-      compactViewport.value?.focus({ preventScroll: true })
+      if (focusContent) compactViewport.value?.focus({ preventScroll: true })
     } else {
       initialRestore = { position, expires: performance.now() + 1400 }
       scrollToPosition(position)
-      readerScroll.value?.focus({ preventScroll: true })
+      if (focusContent) readerScroll.value?.focus({ preventScroll: true })
     }
     flushPosition()
   } catch (error) {
@@ -790,21 +843,64 @@ function showBookmark(bookmark: Bookmark) {
   }
 }
 
-function handleShortcut(action: ShortcutAction): boolean {
+function blocksGlobalShortcut(): boolean {
+  return destroyed || shortcutSettingsOpen.value || capturePromptOpen.value ||
+    requestingCapturePermission.value || Boolean(confirmBook.value) || importing.value
+}
+
+async function dispatchNativeShortcut(action: ShortcutAction) {
+  if (blocksGlobalShortcut()) return
+  if (readingMode.value === 'compact' &&
+    (action === 'previous' || action === 'next' || action === 'addBookmark' ||
+      action === 'resizeNarrower' || action === 'resizeWider')) {
+    if (!await invoke<boolean>('is_reader_window_visible') || readingMode.value !== 'compact' || blocksGlobalShortcut()) return
+  }
+  handleShortcut(action, true)
+}
+
+async function showShortcutInterface(action: ShortcutInterface, fromGlobal: boolean) {
+  if (fromGlobal) {
+    // These commands deliberately open UI. Normalize the compact window first.
+    if (action === 'openSettings' && readingMode.value === 'compact') {
+      await changeReaderMode('normal', false)
+      if (readingMode.value === 'compact' || blocksGlobalShortcut()) return
+    }
+    try {
+      await invoke('focus_reader_window')
+    } catch (error) {
+      notify('无法打开纸间书架窗口', [errorText(error)], true)
+      return
+    }
+    if (blocksGlobalShortcut()) return
+  }
+  switch (action) {
+    case 'importBooks':
+      if (readingMode.value !== 'compact') await importBooks()
+      break
+    case 'searchLibrary':
+      searchBox.value?.focus()
+      searchBox.value?.select()
+      break
+    case 'openSettings':
+      await openShortcutSettings()
+      break
+  }
+}
+
+function handleShortcut(action: ShortcutAction, fromGlobal = false): boolean {
   const mode = readingMode.value
   const book = currentBook.value
   switch (action) {
     case 'importBooks':
       if (mode === 'compact') return false
-      void importBooks()
+      void showShortcutInterface(action, fromGlobal)
       return true
     case 'searchLibrary':
       if (book) return false
-      searchBox.value?.focus()
-      searchBox.value?.select()
+      void showShortcutInterface(action, fromGlobal)
       return true
     case 'openSettings':
-      void openShortcutSettings()
+      void showShortcutInterface(action, fromGlobal)
       return true
     case 'addBookmark':
       if (!book) return false
@@ -812,20 +908,20 @@ function handleShortcut(action: ShortcutAction): boolean {
       return true
     case 'toggleImmersive':
       if (!book || mode === 'compact') return false
-      void changeReaderMode(mode === 'immersive' ? 'normal' : 'immersive')
+      void changeReaderMode(mode === 'immersive' ? 'normal' : 'immersive', !fromGlobal)
       return true
     case 'toggleCompact':
       if (!book) return false
-      if (mode === 'compact') void changeReaderMode('normal')
-      else void openCompactReader()
+      if (mode === 'compact') void changeReaderMode('normal', !fromGlobal)
+      else void openCompactReader(!fromGlobal)
       return true
     case 'previous':
     case 'next': {
-      if (!book) return false
+      if (!book || changingMode.value) return false
       const direction = action === 'previous' ? -1 : 1
-      if (mode === 'compact') stepCompactLine(direction)
-      else if (!chapterLoading.value && !settingsOpen.value && !changingMode.value) {
-        void loadChapter(chapterIndex.value + direction)
+      if (mode === 'compact') stepCompactLine(direction, !fromGlobal)
+      else if (!chapterLoading.value && !settingsOpen.value) {
+        void loadChapter(chapterIndex.value + direction, undefined, false, !fromGlobal)
       }
       return true
     }
@@ -835,17 +931,19 @@ function handleShortcut(action: ShortcutAction): boolean {
       void resizeCompactWindow(action === 'resizeNarrower' ? -72 : 72)
       return true
     case 'exitMode':
-      if (mode !== 'normal') void changeReaderMode('normal')
+      if (mode !== 'normal') void changeReaderMode('normal', !fromGlobal)
       else if (book) closeReader()
       else if (query.value) query.value = ''
       else return false
       return true
     case 'temporaryHide':
     case 'togglePermanentHide':
-      // These shortcuts are handled by the native window.
-      return false
+      if (mode !== 'compact' || fromGlobal) return false
+      void invoke('run_reader_hide_action', { permanent: action === 'togglePermanentHide' })
+        .catch(error => notify('无法隐藏悬浮条', [errorText(error)], true))
+      return true
     case 'quit':
-      if (shortcutSettings.value.shortcuts.quit.modifier || !('__TAURI_INTERNALS__' in window)) return false
+      if (!('__TAURI_INTERNALS__' in window) || (!fromGlobal && shortcutSettings.value.shortcuts.quit.modifier)) return false
       void getCurrentWindow().close().catch(error => notify('无法退出纸间书架', [errorText(error)], true))
       return true
   }
@@ -871,6 +969,10 @@ function keydown(event: KeyboardEvent) {
   }
   const target = event.target instanceof Element ? event.target : null
   const action = shortcutActionForEvent(event, shortcutSettings.value)
+  if (action && registeredShortcuts.value.has(action) && !compatibilityBindings.value[action]) {
+    event.preventDefault()
+    return
+  }
   if (target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])') &&
       (action !== 'searchLibrary' || target !== searchBox.value || !hasModifier || event.shiftKey)) return
   if (action && (!event.repeat || action === 'previous' || action === 'next') && handleShortcut(action)) {
@@ -917,6 +1019,8 @@ watch(compactFontSize, () => {
   if (readingMode.value === 'compact') rebuildCompactLines()
 }, { flush: 'post' })
 
+watch(() => currentBook.value !== null, syncNativeShortcutContext)
+
 onMounted(() => {
   void refreshLibrary()
   void refreshCaptureStatus()
@@ -926,6 +1030,7 @@ onMounted(() => {
   window.addEventListener('focus', recheckCaptureStatus)
   document.addEventListener('visibilitychange', handleVisibility)
   if ('__TAURI_INTERNALS__' in window) {
+    void startNativeShortcuts()
     const appWindow = getCurrentWindow()
     void appWindow.onCloseRequested(async event => {
       event.preventDefault()
@@ -945,6 +1050,7 @@ onBeforeUnmount(() => {
   stopBackdropSampling()
   compactResizeObserver?.disconnect()
   closeUnlisten?.()
+  nativeShortcutUnlisteners.forEach(unlisten => unlisten())
   window.clearTimeout(noticeTimer)
   window.cancelAnimationFrame(resizeFrame)
   window.removeEventListener('keydown', keydown)
@@ -1091,7 +1197,7 @@ onBeforeUnmount(() => {
             </svg>
           </button>
           <button class="icon-button" type="button" aria-label="摸鱼模式" :title="shortcutTitle('摸鱼模式', 'toggleCompact')"
-            :aria-keyshortcuts="ariaKeyLabel('toggleCompact')" :disabled="!chapter || changingMode" @click="openCompactReader">
+            :aria-keyshortcuts="ariaKeyLabel('toggleCompact')" :disabled="!chapter || changingMode" @click="openCompactReader()">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="3.5" y="7.5" width="17" height="9" rx="2.5" />
@@ -1250,6 +1356,7 @@ onBeforeUnmount(() => {
     </div>
 
     <ShortcutSettingsDialog v-if="shortcutSettingsOpen" :settings="shortcutSettings" :saving="shortcutSettingsSaving"
+      :conflicts="shortcutConflicts" :compatibility-bindings="compatibilityBindings"
       :error="shortcutSettingsError" @save="saveShortcutSettings" @close="closeShortcutSettings" />
 
     <aside v-if="notice && (readingMode === 'normal' || (readingMode === 'immersive' && notice.error))" class="toast" :class="{ 'toast-error': notice.error }"

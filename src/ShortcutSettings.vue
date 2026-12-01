@@ -5,6 +5,7 @@ import Icon from './Icon.vue'
 import {
   copyShortcutSettings,
   defaultShortcutSettings,
+  hideActions,
   sameShortcut,
   shortcutActions,
   shortcutBindingFromEvent,
@@ -13,6 +14,8 @@ import {
   temporaryHideDuration,
   type ShortcutAction,
   type ShortcutBinding,
+  type ShortcutConflict,
+  type ShortcutScope,
   type ShortcutSettingsData,
 } from './shortcuts'
 
@@ -20,6 +23,8 @@ const props = defineProps<{
   settings: ShortcutSettingsData
   saving?: boolean
   error?: string
+  conflicts?: ShortcutConflict[]
+  compatibilityBindings?: Partial<Record<ShortcutAction, ShortcutBinding>>
 }>()
 const emit = defineEmits<{
   save: [settings: ShortcutSettingsData]
@@ -33,9 +38,24 @@ const cancelSingleKeyButton = ref<HTMLButtonElement | null>(null)
 const draft = ref(copyShortcutSettings(props.settings))
 const seconds = ref<number | string>(props.settings.temporaryHideSeconds)
 const recording = ref<ShortcutAction | null>(null)
-const pendingSingleKey = ref<{ action: ShortcutAction; binding: ShortcutBinding } | null>(null)
+const pendingSingleKey = ref<{
+  action: ShortcutAction
+  binding: ShortcutBinding
+  scope: ShortcutScope
+  returnFocus: HTMLElement
+} | null>(null)
 const feedback = ref('')
-const hideActions = ['temporaryHide', 'togglePermanentHide'] as const
+const editorError = ref('')
+const scopeOptions: Record<ShortcutScope, string> = {
+  window: '仅窗口内',
+  global: '应用运行时全局',
+  compact: '仅摸鱼模式全局',
+}
+const singleKeyWarnings: Record<ShortcutScope, string> = {
+  window: '在纸间书架中按这个键时，可能会误触。',
+  global: '应用运行时，在其他应用中按这个键也会触发，可能截走正常输入。',
+  compact: '摸鱼模式开启时，在其他应用中按这个键也会触发，可能截走正常输入。',
+}
 const otherActions = shortcutActions.filter(action => !hideActions.some(hideAction => hideAction === action))
 const shortcutGroups = [
   { id: 'shortcut-hide-heading', label: '摸鱼模式隐藏', actions: hideActions, showDuration: true },
@@ -49,6 +69,27 @@ const durationValid = computed(() => {
   const value = Number(seconds.value)
   return Number.isInteger(value) && value >= temporaryHideDuration.min && value <= temporaryHideDuration.max
 })
+const savedConflicts = computed(() => {
+  const conflicts: Partial<Record<ShortcutAction, string>> = {}
+  for (const { action, message } of props.conflicts ?? []) {
+    if (draft.value.scopes[action] === props.settings.scopes[action] &&
+        sameShortcut(draft.value.shortcuts[action], props.settings.shortcuts[action])) {
+      conflicts[action] = message
+    }
+  }
+  return conflicts
+})
+const savedAlternateLabels = computed(() => {
+  const labels: Partial<Record<ShortcutAction, string>> = {}
+  for (const action of shortcutActions) {
+    const binding = props.compatibilityBindings?.[action]
+    if (binding && draft.value.scopes[action] === props.settings.scopes[action] &&
+        sameShortcut(draft.value.shortcuts[action], props.settings.shortcuts[action])) {
+      labels[action] = shortcutLabel(binding)
+    }
+  }
+  return labels
+})
 
 async function setNativeEditorActive(active: boolean) {
   if (!('__TAURI_INTERNALS__' in window)) return
@@ -56,6 +97,7 @@ async function setNativeEditorActive(active: boolean) {
     await invoke('set_shortcut_editor_active', { active })
   } catch (error) {
     console.warn('无法切换快捷键录入状态', error)
+    if (active) editorError.value = '全局快捷键未能暂停，可能影响按键录入。'
   }
 }
 
@@ -92,6 +134,30 @@ function recordShortcut(action: ShortcutAction, event: MouseEvent) {
   recordingButton.focus({ preventScroll: true })
 }
 
+function confirmSingleKey(action: ShortcutAction, binding: ShortcutBinding, scope: ShortcutScope, returnFocus: HTMLElement) {
+  pendingSingleKey.value = { action, binding, scope, returnFocus }
+  stopRecording()
+  void nextTick(() => {
+    singleKeyDialog.value?.showModal()
+    cancelSingleKeyButton.value?.focus()
+  })
+}
+
+function changeScope(action: ShortcutAction, event: Event) {
+  const select = event.currentTarget as HTMLSelectElement
+  const scope = select.value as ShortcutScope
+  const current = draft.value.scopes[action]
+  stopRecording()
+  if (scope === current) return
+  const binding = draft.value.shortcuts[action]
+  if (scope !== 'window' && !binding.modifier) {
+    select.value = current
+    confirmSingleKey(action, binding, scope, select)
+    return
+  }
+  draft.value.scopes[action] = scope
+}
+
 function onRecordingKeydown(event: KeyboardEvent) {
   const action = recording.value
   if (!action || !dialog.value?.open || pendingSingleKey.value || props.saving || event.isComposing) return
@@ -111,13 +177,8 @@ function onRecordingKeydown(event: KeyboardEvent) {
     feedback.value = `${shortcutLabel(binding)} 已用于「${shortcutNames[conflict]}」。`
     return
   }
-  if (!binding.modifier) {
-    pendingSingleKey.value = { action, binding }
-    stopRecording()
-    void nextTick(() => {
-      singleKeyDialog.value?.showModal()
-      cancelSingleKeyButton.value?.focus()
-    })
+  if (!binding.modifier && recordingButton) {
+    confirmSingleKey(action, binding, draft.value.scopes[action], recordingButton)
     return
   }
   draft.value.shortcuts[action] = binding
@@ -126,9 +187,13 @@ function onRecordingKeydown(event: KeyboardEvent) {
 
 function finishSingleKey(confirmed: boolean) {
   const candidate = pendingSingleKey.value
-  if (candidate && confirmed) draft.value.shortcuts[candidate.action] = candidate.binding
+  if (candidate && confirmed) {
+    draft.value.shortcuts[candidate.action] = candidate.binding
+    draft.value.scopes[candidate.action] = candidate.scope
+  }
   singleKeyDialog.value?.close()
   pendingSingleKey.value = null
+  candidate?.returnFocus.focus({ preventScroll: true })
 }
 
 function ignoreConfirmationRepeat(event: KeyboardEvent) {
@@ -163,7 +228,10 @@ function save() {
       <header class="shortcut-header">
         <div>
           <h2 id="shortcut-settings-title">快捷键设置</h2>
-          <p id="shortcut-settings-help">点选一项后录入单键或组合键。单键需确认，点按同一项可取消录入。</p>
+          <p id="shortcut-settings-help">
+            点快捷键可重新录入，单键需确认。「仅摸鱼模式全局」在其他模式按窗口内处理。
+            全局按键可能占用其他应用的操作，例如 ⌥← 按词移动光标。
+          </p>
         </div>
         <button ref="closeButton" type="button" class="icon-button" aria-label="关闭快捷键设置" :disabled="saving"
           @click="emit('close')"><Icon name="close" :size="18" /></button>
@@ -172,16 +240,31 @@ function save() {
       <div class="shortcut-scroll">
         <section v-for="group in shortcutGroups" :key="group.id" :aria-labelledby="group.id">
           <h3 :id="group.id">{{ group.label }}</h3>
-          <p v-if="group.showDuration" class="scope-note">摸鱼模式下，即使其他窗口在前台，也可以使用这两个快捷键。</p>
+          <p v-if="group.showDuration && draft.scopes.togglePermanentHide === 'window'" class="scope-note">
+            永久隐藏后，可从 Dock 点击「纸间书架」恢复悬浮条。
+          </p>
           <ul class="shortcut-list">
             <li v-for="action in group.actions" :key="action" class="shortcut-row">
-              <span>{{ shortcutNames[action] }}</span>
-              <button type="button" class="binding-button" :aria-pressed="recording === action"
-                :aria-label="`${shortcutNames[action]}，当前为 ${shortcutLabel(draft.shortcuts[action])}`"
-                :disabled="saving" @click="recordShortcut(action, $event)">
-                <span v-if="recording === action">按下快捷键</span>
-                <kbd v-else>{{ shortcutLabel(draft.shortcuts[action]) }}</kbd>
-              </button>
+              <span>
+                {{ shortcutNames[action] }}
+                <small v-if="savedAlternateLabels[action]" class="alternate-key">后台 {{ savedAlternateLabels[action] }}</small>
+              </span>
+              <div class="shortcut-controls">
+                <button type="button" class="binding-button" :aria-pressed="recording === action"
+                  :aria-label="`${shortcutNames[action]}，当前为 ${shortcutLabel(draft.shortcuts[action])}`"
+                  :disabled="saving" @click="recordShortcut(action, $event)">
+                  <span v-if="recording === action">按下快捷键</span>
+                  <kbd v-else>{{ shortcutLabel(draft.shortcuts[action]) }}</kbd>
+                </button>
+                <select class="scope-select" :value="draft.scopes[action]" :aria-label="`${shortcutNames[action]}的作用范围`"
+                  :aria-describedby="savedConflicts[action] ? `shortcut-conflict-${action}` : undefined"
+                  :disabled="saving" @change="changeScope(action, $event)">
+                  <option v-for="(label, scope) in scopeOptions" :key="scope" :value="scope">{{ label }}</option>
+                </select>
+              </div>
+              <p v-if="savedConflicts[action]" :id="`shortcut-conflict-${action}`" class="shortcut-error row-conflict">
+                {{ savedConflicts[action] }}
+              </p>
             </li>
             <li v-if="group.showDuration" class="shortcut-row">
               <label for="shortcut-hide-duration">临时隐藏时长</label>
@@ -200,7 +283,7 @@ function save() {
       </div>
 
       <footer class="shortcut-footer">
-        <div v-if="feedback || error" class="shortcut-error" role="status">{{ feedback || error }}</div>
+        <div v-if="feedback || error || editorError" class="shortcut-error" role="status">{{ feedback || error || editorError }}</div>
         <div class="shortcut-actions">
           <button type="button" class="secondary-button" :disabled="saving" @click="restoreDefaults">恢复默认</button>
           <button type="button" class="secondary-button" :disabled="saving" @click="emit('close')">取消</button>
@@ -217,9 +300,7 @@ function save() {
     <h2 id="single-key-title">使用单键快捷键？</h2>
     <p v-if="pendingSingleKey" id="single-key-description">
       单独按 <kbd>{{ shortcutLabel(pendingSingleKey.binding) }}</kbd> 会触发「{{ shortcutNames[pendingSingleKey.action] }}」。
-      {{ hideActions.some(action => action === pendingSingleKey?.action)
-        ? '摸鱼模式开启时，在其他应用中按这个键也会触发，可能影响输入。'
-        : '在纸间书架中按这个键时，可能会误触。' }}
+      {{ singleKeyWarnings[pendingSingleKey.scope] }}
     </p>
     <div class="single-key-actions">
       <button ref="cancelSingleKeyButton" type="button" class="secondary-button" @click="finishSingleKey(false)">取消</button>
@@ -230,7 +311,7 @@ function save() {
 
 <style scoped>
 .shortcut-settings {
-  width: min(580px, calc(100vw - 40px));
+  width: min(640px, calc(100vw - 40px));
   max-width: none;
   max-height: min(650px, calc(100vh - 44px));
   padding: 0;
@@ -267,14 +348,29 @@ function save() {
 .scope-note { margin-bottom: 8px; }
 .shortcut-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border); }
 .shortcut-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  column-gap: 12px;
   min-height: 37px;
   border-bottom: 1px solid var(--border);
   font-size: 13px;
 }
+
+.shortcut-controls { display: flex; align-items: center; gap: 8px; }
+.alternate-key { margin-inline-start: 6px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.scope-select {
+  min-height: 27px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--ink);
+  background: var(--surface);
+  font: inherit;
+  font-size: 12px;
+}
+.scope-select:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.row-conflict { grid-column: 1 / -1; padding-bottom: 5px; }
 
 .binding-button {
   min-width: 88px;

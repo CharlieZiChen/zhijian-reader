@@ -15,5 +15,21 @@
     "togglePermanentHide": { "modifier": "alt", "key": "Digit2" },
     "quit": { "modifier": "meta", "key": "KeyQ" }
   },
+  "scopes": {
+    "importBooks": "window",
+    "searchLibrary": "window",
+    "openSettings": "window",
+    "addBookmark": "global",
+    "toggleImmersive": "global",
+    "toggleCompact": "global",
+    "previous": "global",
+    "next": "global",
+    "resizeNarrower": "compact",
+    "resizeWider": "compact",
+    "exitMode": "global",
+    "temporaryHide": "compact",
+    "togglePermanentHide": "compact",
+    "quit": "window"
+  },
   "temporaryHideSeconds": 10
 }

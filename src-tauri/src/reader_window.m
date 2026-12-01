@@ -148,6 +148,43 @@ static void restoreCompactWindow(NSWindow *window, ReaderWindowState *state) {
     [window orderFrontRegardless];
 }
 
+void zj_reopen_reader_window(void *nativeWindow) {
+    NSWindow *window = (__bridge NSWindow *)nativeWindow;
+    ReaderWindowState *state = windowState(window);
+    if (state.mode == ReaderModeCompact && state.compactVisibility != CompactVisible) {
+        restoreCompactWindow(window, state);
+    }
+}
+
+void zj_focus_reader_window(void *nativeWindow) {
+    NSWindow *window = (__bridge NSWindow *)nativeWindow;
+    zj_reopen_reader_window(nativeWindow);
+    if (NSApp.isHidden) {
+        [NSApp unhideWithoutActivation];
+    }
+    if (window.isMiniaturized) {
+        [window deminiaturize:nil];
+    }
+    [window makeKeyAndOrderFront:nil];
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
+int zj_is_reader_window_visible(void *nativeWindow) {
+    NSWindow *window = (__bridge NSWindow *)nativeWindow;
+    ReaderWindowState *state = windowState(window);
+    return !NSApp.isHidden && window.isVisible && !window.isMiniaturized
+        && (state.mode != ReaderModeCompact || state.compactVisibility == CompactVisible);
+}
+
+int zj_needs_option_hotkey_fallback(void) {
+    NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
+    return version.majorVersion == 15 && version.minorVersion < 2;
+}
+
 void zj_handle_reader_hide_shortcut(void *nativeWindow, int permanent, unsigned int seconds) {
     NSWindow *window = (__bridge NSWindow *)nativeWindow;
     ReaderWindowState *state = windowState(window);
@@ -249,7 +286,15 @@ int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
     }
     state.mode = requestedMode;
     state.modeRevision++;
-    if (restoreVisibility) {
+    if (requestedMode == ReaderModeCompact) {
+        if (NSApp.isHidden) {
+            [NSApp unhideWithoutActivation];
+        }
+        if (window.isMiniaturized) {
+            [window deminiaturize:nil];
+        }
+        [window orderFrontRegardless];
+    } else if (restoreVisibility) {
         [window orderFrontRegardless];
     }
     return 0;
@@ -257,8 +302,12 @@ int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
 
 int zj_resize_compact_window(void *nativeWindow, double delta) {
     NSWindow *window = (__bridge NSWindow *)nativeWindow;
-    if (windowState(window).mode != ReaderModeCompact) {
+    ReaderWindowState *state = windowState(window);
+    if (state.mode != ReaderModeCompact) {
         return 2;
+    }
+    if (state.compactVisibility != CompactVisible) {
+        return 0;
     }
     NSScreen *screen = window.screen ?: NSScreen.mainScreen;
     if (screen == nil) {

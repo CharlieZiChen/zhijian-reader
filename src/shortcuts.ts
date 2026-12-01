@@ -6,8 +6,11 @@ export const shortcutActions = [
   'resizeWider', 'exitMode', 'temporaryHide', 'togglePermanentHide', 'quit',
 ] as const
 
+export const hideActions = ['temporaryHide', 'togglePermanentHide'] as const
+
 export type ShortcutAction = typeof shortcutActions[number]
 export type ShortcutModifier = 'alt' | 'control' | 'meta' | 'shift'
+export type ShortcutScope = 'window' | 'global' | 'compact'
 
 export interface ShortcutBinding {
   modifier: ShortcutModifier | null
@@ -16,7 +19,13 @@ export interface ShortcutBinding {
 
 export interface ShortcutSettingsData {
   shortcuts: Record<ShortcutAction, ShortcutBinding>
+  scopes: Record<ShortcutAction, ShortcutScope>
   temporaryHideSeconds: number
+}
+
+export interface ShortcutConflict {
+  action: ShortcutAction
+  message: string
 }
 
 export const shortcutNames: Record<ShortcutAction, string> = {
@@ -61,14 +70,25 @@ const specialKeys: Record<string, string> = {
 const functionKey = /^F(?:[1-9]|1[0-2])$/
 const letterOrDigit = /^(?:Key[A-Z]|Digit[0-9])$/
 
-export function copyShortcutSettings(settings: ShortcutSettingsData): ShortcutSettingsData {
+const defaultSettings = defaults as ShortcutSettingsData
+
+export function copyShortcutSettings(
+  settings: Omit<ShortcutSettingsData, 'scopes'> & { scopes?: Partial<ShortcutSettingsData['scopes']> },
+): ShortcutSettingsData {
   const shortcuts = {} as ShortcutSettingsData['shortcuts']
-  for (const action of shortcutActions) shortcuts[action] = { ...settings.shortcuts[action] }
-  return { shortcuts, temporaryHideSeconds: settings.temporaryHideSeconds }
+  const scopes = { ...defaultSettings.scopes }
+  for (const action of shortcutActions) {
+    shortcuts[action] = { ...settings.shortcuts[action] }
+    // Legacy customized keys were local except for the two compact hide actions.
+    const usesDefaultScope = hideActions.some(hideAction => hideAction === action) ||
+      sameShortcut(shortcuts[action], defaultSettings.shortcuts[action])
+    scopes[action] = settings.scopes?.[action] ?? (usesDefaultScope ? scopes[action] : 'window')
+  }
+  return { shortcuts, scopes, temporaryHideSeconds: settings.temporaryHideSeconds }
 }
 
 export function defaultShortcutSettings(): ShortcutSettingsData {
-  return copyShortcutSettings(defaults as ShortcutSettingsData)
+  return copyShortcutSettings(defaultSettings)
 }
 
 export function sameShortcut(a: ShortcutBinding, b: ShortcutBinding): boolean {

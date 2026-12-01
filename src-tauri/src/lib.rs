@@ -147,13 +147,25 @@ pub fn run() {
             reader_shortcuts::get_shortcut_settings,
             reader_shortcuts::set_shortcut_settings,
             reader_shortcuts::set_shortcut_editor_active,
+            reader_shortcuts::set_reader_shortcut_context,
+            reader_shortcuts::run_reader_hide_action,
             window_modes::set_reader_window_mode,
+            window_modes::focus_reader_window,
+            window_modes::is_reader_window_visible,
             window_modes::resize_compact_window,
             window_modes::sample_reader_backdrop,
             window_modes::reader_capture_status,
             window_modes::request_reader_capture_permission,
             window_modes::open_reader_capture_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("无法打开纸间书架");
+        .build(tauri::generate_context!())
+        .expect("无法打开纸间书架")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Reopen { .. }) {
+                if let Some(window) = app.get_webview_window("main") {
+                    window_modes::reopen_reader_window(window);
+                }
+            }
+        });
 }

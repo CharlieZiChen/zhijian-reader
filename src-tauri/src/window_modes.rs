@@ -43,6 +43,25 @@ pub(crate) fn run_hide_action(window: WebviewWindow, permanent: bool, seconds: u
     platform::run_hide_action(window, permanent, seconds);
 }
 
+pub(crate) fn needs_option_hotkey_fallback() -> bool {
+    platform::needs_option_hotkey_fallback()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reopen_reader_window(window: WebviewWindow) {
+    platform::reopen(window);
+}
+
+#[tauri::command]
+pub async fn focus_reader_window(window: WebviewWindow) -> Result<(), String> {
+    platform::focus(window).await
+}
+
+#[tauri::command]
+pub async fn is_reader_window_visible(window: WebviewWindow) -> Result<bool, String> {
+    platform::is_visible(window).await
+}
+
 #[tauri::command]
 pub async fn resize_compact_window(window: WebviewWindow, delta: f64) -> Result<(), String> {
     if !delta.is_finite() {
@@ -122,6 +141,10 @@ mod platform {
         fn zj_set_reader_window_mode(window: *mut c_void, mode: i32) -> i32;
         fn zj_resize_compact_window(window: *mut c_void, delta: f64) -> i32;
         fn zj_handle_reader_hide_shortcut(window: *mut c_void, permanent: i32, seconds: u32);
+        fn zj_reopen_reader_window(window: *mut c_void);
+        fn zj_focus_reader_window(window: *mut c_void);
+        fn zj_is_reader_window_visible(window: *mut c_void) -> i32;
+        fn zj_needs_option_hotkey_fallback() -> i32;
         fn zj_reader_capture_status() -> i32;
         fn zj_request_reader_capture_permission() -> i32;
         fn zj_open_reader_capture_settings() -> i32;
@@ -190,6 +213,36 @@ mod platform {
                 unsafe { zj_handle_reader_hide_shortcut(native, i32::from(permanent), seconds) };
             }
         });
+    }
+
+    pub fn needs_option_hotkey_fallback() -> bool {
+        unsafe { zj_needs_option_hotkey_fallback() != 0 }
+    }
+
+    pub fn reopen(window: WebviewWindow) {
+        let context = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(native) = native_window(&context) {
+                unsafe { zj_reopen_reader_window(native) };
+            }
+        });
+    }
+
+    pub async fn focus(window: WebviewWindow) -> Result<(), String> {
+        on_main(window, move |window| {
+            let native = native_window(&window)?;
+            unsafe { zj_focus_reader_window(native) };
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn is_visible(window: WebviewWindow) -> Result<bool, String> {
+        on_main(window, move |window| {
+            let native = native_window(&window)?;
+            Ok(unsafe { zj_is_reader_window_visible(native) != 0 })
+        })
+        .await
     }
 
     pub async fn resize(window: WebviewWindow, delta: f64) -> Result<(), String> {
@@ -265,6 +318,18 @@ mod platform {
     }
 
     pub fn run_hide_action(_: WebviewWindow, _: bool, _: u32) {}
+
+    pub fn needs_option_hotkey_fallback() -> bool {
+        false
+    }
+
+    pub async fn focus(_: WebviewWindow) -> Result<(), String> {
+        Err("该阅读窗口模式需要 macOS。".into())
+    }
+
+    pub async fn is_visible(_: WebviewWindow) -> Result<bool, String> {
+        Ok(false)
+    }
 
     pub async fn resize(_: WebviewWindow, _: f64) -> Result<(), String> {
         Err("该阅读窗口模式需要 macOS。".into())
