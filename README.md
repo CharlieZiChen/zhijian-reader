@@ -14,20 +14,19 @@
 
 ## 下载和安装
 
-当前版本为 **0.3.3**。公开安装包适用于搭载 **Apple 芯片（arm64）** 的 Mac，要求 **macOS 13 或更高版本**。悬浮条自动配色和字号适配要求 **macOS 14 或更高版本**。
+当前版本为 **0.3.4**。公开安装包适用于搭载 **Apple 芯片（arm64）** 的 Mac，要求 **macOS 13 或更高版本**。悬浮条自动配色和字号适配要求 **macOS 14 或更高版本**。
 
-1. 从 Release 下载 `Zhijian-Reader-v0.3.3-macos-arm64.zip` 并解压。
+1. 从 Release 下载 `Zhijian-Reader-v0.3.4-macos-arm64.zip` 并解压。
 2. 将 `纸间书架.app` 拖入「应用程序」，然后打开。安装后也可从启动台搜索「纸间书架」。
 
-[下载 v0.3.3（Apple 芯片版）](https://github.com/CharlieZiChen/zhijian-reader/releases/download/v0.3.3/Zhijian-Reader-v0.3.3-macos-arm64.zip) · [SHA-256 校验文件](https://github.com/CharlieZiChen/zhijian-reader/releases/download/v0.3.3/Zhijian-Reader-v0.3.3-macos-arm64.zip.sha256) · [所有版本](https://github.com/CharlieZiChen/zhijian-reader/releases)
+[下载 v0.3.4（Apple 芯片版）](https://github.com/CharlieZiChen/zhijian-reader/releases/download/v0.3.4/Zhijian-Reader-v0.3.4-macos-arm64.zip) · [SHA-256 校验文件](https://github.com/CharlieZiChen/zhijian-reader/releases/download/v0.3.4/Zhijian-Reader-v0.3.4-macos-arm64.zip.sha256) · [所有版本](https://github.com/CharlieZiChen/zhijian-reader/releases)
 
 此安装包使用临时签名（ad hoc），尚未经过 Apple 公证。macOS 可能在首次打开时提示安全检查。遇到提示时，请先确认下载来源和文件完整性，再按 Apple 的说明处理。 [Apple 支持 · 在 Mac 上安全地打开 App](https://support.apple.com/zh-cn/102445)
 
-## 0.3.3 更新
+## 0.3.4 更新
 
-- 每项快捷键可设置作用范围。摸鱼模式的后台换行、调宽和隐藏可在其他应用保持前台时触发。
-- 录入新快捷键时暂停全局注册。保存时会检查按键占用，保存失败会保留原设置。
-- 为 macOS 15.0 和 15.1 提供 `⌃` 后台备用键。该系统版本的后台换行和隐藏仍待实体键盘复测。 [完整发布说明](https://github.com/CharlieZiChen/zhijian-reader/releases/tag/v0.3.3)
+- 摸鱼模式支持三种排版状态。两种锁定方式都可手动选择字体和字号。「仅锁定排版」继续自动适配配色，「锁定排版和配色」同时固定底色和字色。
+- 默认按 `⌃,` 打开字体和字号菜单，按 `⌃.` 循环切换三种状态。两项可自定义，摸鱼模式下可在其他应用保持前台时使用。 [完整发布说明](https://github.com/CharlieZiChen/zhijian-reader/releases/tag/v0.3.4)
 
 ## 快捷键
 
@@ -49,10 +48,20 @@ macOS 15.0 和 15.1 上，快捷键设置会为作用范围设为全局的阅读
 | `⌥M` | 切换摸鱼模式 | 应用运行时全局 |
 | `⌥←`、`⌥→` | 常规阅读时切换章节，摸鱼模式下逐行切换 | 应用运行时全局 |
 | `⌘=`、`⌘−` | 调整悬浮条宽度 | 仅摸鱼模式全局 |
+| `⌃,` | 打开悬浮条字体和字号菜单 | 仅摸鱼模式全局 |
+| `⌃.` | 循环切换三个悬浮条排版状态 | 仅摸鱼模式全局 |
 | `⌥Esc` | 退出阅读模式或返回书架 | 应用运行时全局 |
 | `⌥1` | 临时隐藏悬浮条，默认 10 秒 | 仅摸鱼模式全局 |
 | `⌥2` | 隐藏悬浮条，再按一次恢复 | 仅摸鱼模式全局 |
 | `⌘Q` | 退出应用 | 仅窗口内 |
+
+### 摸鱼模式的锁定排版
+
+右键单行悬浮条打开排版菜单。选择「仅锁定排版」后，可以手动调整字号和字体，底色和字色继续随环境变化。选择「锁定排版和配色」会同时固定当时显示的底色和字色。切回「自动排版」可恢复原有的环境适配。
+
+两种锁定方式共用已保存的手动字号和字体。字体可从常用选项或本机字体中选择。调整后从原来的阅读位置继续。
+
+默认按 `⌃,` 打开字体和字号菜单。自动排版下选中字体或调整字号会进入「仅锁定排版」，取消菜单会回到原状态。按 `⌃.` 按顺序循环切换「自动排版 → 仅锁定排版 → 锁定排版和配色 → 自动排版」。两个按键都可在「快捷键设置 → 摸鱼模式排版」修改。
 
 ## 本地数据和取色权限
 

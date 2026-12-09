@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
 import {
+  compactAppearanceActions,
   copyShortcutSettings,
   defaultShortcutSettings,
   hideActions,
@@ -56,9 +57,12 @@ const singleKeyWarnings: Record<ShortcutScope, string> = {
   global: '应用运行时，在其他应用中按这个键也会触发，可能截走正常输入。',
   compact: '摸鱼模式开启时，在其他应用中按这个键也会触发，可能截走正常输入。',
 }
-const otherActions = shortcutActions.filter(action => !hideActions.some(hideAction => hideAction === action))
+const otherActions = shortcutActions.filter(action =>
+  !hideActions.some(hideAction => hideAction === action) &&
+  !compactAppearanceActions.some(appearanceAction => appearanceAction === action))
 const shortcutGroups = [
   { id: 'shortcut-hide-heading', label: '摸鱼模式隐藏', actions: hideActions, showDuration: true },
+  { id: 'shortcut-appearance-heading', label: '摸鱼模式排版', actions: compactAppearanceActions, showDuration: false },
   { id: 'shortcut-general-heading', label: '常用快捷键', actions: otherActions, showDuration: false },
 ]
 const modifierOnly = /^(?:Alt|Control|Meta|Shift)(?:Left|Right)$/

@@ -33,13 +33,15 @@ enum Action {
     Next,
     ResizeNarrower,
     ResizeWider,
+    OpenCompactTypography,
+    CycleCompactAppearance,
     ExitMode,
     TemporaryHide,
     TogglePermanentHide,
     Quit,
 }
 
-const ACTIONS: [Action; 14] = [
+const ACTIONS: [Action; 16] = [
     Action::ImportBooks,
     Action::SearchLibrary,
     Action::OpenSettings,
@@ -50,10 +52,17 @@ const ACTIONS: [Action; 14] = [
     Action::Next,
     Action::ResizeNarrower,
     Action::ResizeWider,
+    Action::OpenCompactTypography,
+    Action::CycleCompactAppearance,
     Action::ExitMode,
     Action::TemporaryHide,
     Action::TogglePermanentHide,
     Action::Quit,
+];
+
+const COMPACT_APPEARANCE_ACTIONS: [Action; 2] = [
+    Action::OpenCompactTypography,
+    Action::CycleCompactAppearance,
 ];
 
 impl Action {
@@ -69,6 +78,8 @@ impl Action {
             Self::Next => "下一章或下一行",
             Self::ResizeNarrower => "缩窄悬浮条",
             Self::ResizeWider => "加宽悬浮条",
+            Self::OpenCompactTypography => "调整悬浮条字体",
+            Self::CycleCompactAppearance => "切换悬浮条锁定状态",
             Self::ExitMode => "退出阅读模式或返回书架",
             Self::TemporaryHide => "临时隐藏",
             Self::TogglePermanentHide => "永久隐藏或恢复",
@@ -84,6 +95,7 @@ impl Action {
             | Self::TogglePermanentHide
             | Self::ResizeNarrower
             | Self::ResizeWider => compact,
+            Self::OpenCompactTypography | Self::CycleCompactAppearance => has_book && compact,
             Self::ImportBooks => !compact,
             Self::SearchLibrary => !has_book,
             Self::OpenSettings | Self::ExitMode | Self::Quit => true,
@@ -210,20 +222,46 @@ impl ShortcutSettings {
         settings
     }
 
-    fn fill_missing_scopes(&mut self) {
-        if self.scopes.len() != ACTIONS.len() {
-            let defaults = Self::defaults();
-            for (action, default_scope) in defaults.scopes {
-                let previously_global =
-                    matches!(action, Action::TemporaryHide | Action::TogglePermanentHide);
-                let unchanged = self.shortcuts.get(&action) == defaults.shortcuts.get(&action);
-                let scope = if unchanged || previously_global {
-                    default_scope
-                } else {
-                    ShortcutScope::Window
-                };
-                self.scopes.entry(action).or_insert(scope);
+    fn migrate_legacy_settings(&mut self) {
+        if self.shortcuts.len() == ACTIONS.len() && self.scopes.len() == ACTIONS.len() {
+            return;
+        }
+        let defaults = Self::defaults();
+        for action in COMPACT_APPEARANCE_ACTIONS {
+            if self.shortcuts.contains_key(&action) {
+                continue;
             }
+            let preferred = &defaults.shortcuts[&action];
+            let binding = if self.shortcuts.values().any(|binding| binding == preferred) {
+                // Keep both preferred keys available for their respective actions.
+                ["Semicolon", "Quote", "BracketLeft", "BracketRight", "Slash"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(('A'..='Z').map(|letter| format!("Key{letter}")))
+                    .map(|key| Binding {
+                        modifier: Some(Modifier::Control),
+                        key,
+                    })
+                    .find(|candidate| !self.shortcuts.values().any(|binding| binding == candidate))
+                    .expect("新增排版快捷键应有空闲的 Control 组合键")
+            } else {
+                preferred.clone()
+            };
+            self.shortcuts.insert(action, binding);
+            self.scopes
+                .entry(action)
+                .or_insert(defaults.scopes[&action]);
+        }
+        for (action, default_scope) in defaults.scopes {
+            let previously_global =
+                matches!(action, Action::TemporaryHide | Action::TogglePermanentHide);
+            let unchanged = self.shortcuts.get(&action) == defaults.shortcuts.get(&action);
+            let scope = if unchanged || previously_global {
+                default_scope
+            } else {
+                ShortcutScope::Window
+            };
+            self.scopes.entry(action).or_insert(scope);
         }
     }
 
@@ -349,7 +387,7 @@ impl ReaderShortcuts {
             .ok()
             .and_then(|text| serde_json::from_slice::<ShortcutSettings>(&text).ok())
             .map(|mut settings| {
-                settings.fill_missing_scopes();
+                settings.migrate_legacy_settings();
                 settings
             })
             .filter(|settings| settings.validate().is_ok())
@@ -447,7 +485,7 @@ pub async fn set_shortcut_settings(
     app: AppHandle,
     mut settings: ShortcutSettings,
 ) -> Result<ShortcutSettings, String> {
-    settings.fill_missing_scopes();
+    settings.migrate_legacy_settings();
     settings.validate()?;
     on_shortcuts(app, move |app, shortcuts| {
         let mut state = shortcuts.state.lock().map_err(|_| "无法保存快捷键设置。")?;
@@ -786,6 +824,7 @@ pub(crate) fn release_shortcuts(app: AppHandle) {
 mod tests {
     use super::{
         Action, Binding, Modifier, ReaderShortcuts, ShortcutScope, ShortcutSettings, ACTIONS,
+        COMPACT_APPEARANCE_ACTIONS,
     };
 
     #[test]
@@ -820,7 +859,7 @@ mod tests {
         legacy["shortcuts"]["temporaryHide"]["key"] = serde_json::json!("Digit7");
 
         let mut migrated: ShortcutSettings = serde_json::from_value(legacy).unwrap();
-        migrated.fill_missing_scopes();
+        migrated.migrate_legacy_settings();
         assert!(migrated.validate().is_ok());
         assert_eq!(migrated.scopes[&Action::Previous], ShortcutScope::Window);
         assert_eq!(migrated.shortcuts[&Action::Previous].key, "KeyG");
@@ -830,6 +869,59 @@ mod tests {
             ShortcutScope::Compact
         );
         assert_eq!(migrated.shortcuts[&Action::TemporaryHide].key, "Digit7");
+    }
+
+    #[test]
+    fn adds_appearance_keys_without_overwriting_existing_bindings_and_scopes() {
+        let mut older = ShortcutSettings::defaults();
+        for action in COMPACT_APPEARANCE_ACTIONS {
+            older.shortcuts.remove(&action);
+            older.scopes.remove(&action);
+        }
+        older.temporary_hide_seconds = 18;
+        older.shortcuts.insert(
+            Action::Previous,
+            Binding {
+                modifier: Some(Modifier::Control),
+                key: "Comma".into(),
+            },
+        );
+        older.scopes.insert(Action::Previous, ShortcutScope::Window);
+        older.scopes.insert(Action::Next, ShortcutScope::Compact);
+
+        let mut migrated = older.clone();
+        migrated.migrate_legacy_settings();
+        assert!(migrated.validate().is_ok());
+        for (action, binding) in &older.shortcuts {
+            assert_eq!(&migrated.shortcuts[action], binding);
+            assert_eq!(migrated.scopes[action], older.scopes[action]);
+        }
+        assert_eq!(migrated.temporary_hide_seconds, 18);
+        assert_eq!(
+            migrated.shortcuts[&Action::OpenCompactTypography].accelerator(),
+            "Ctrl+Semicolon"
+        );
+        assert_eq!(
+            migrated.shortcuts[&Action::CycleCompactAppearance].accelerator(),
+            "Ctrl+Period"
+        );
+        for action in COMPACT_APPEARANCE_ACTIONS {
+            assert_eq!(migrated.scopes[&action], ShortcutScope::Compact);
+        }
+
+        older.shortcuts.insert(
+            Action::Next,
+            Binding {
+                modifier: Some(Modifier::Control),
+                key: "Period".into(),
+            },
+        );
+        older.migrate_legacy_settings();
+        assert!(older.validate().is_ok());
+        assert_eq!(
+            older.shortcuts[&Action::CycleCompactAppearance].accelerator(),
+            "Ctrl+Quote"
+        );
     }
 
     #[test]
@@ -851,10 +943,16 @@ mod tests {
         assert!(state.wants_native(Action::Previous));
         assert!(state.wants_native(Action::ToggleCompact));
         assert!(!state.wants_native(Action::TemporaryHide));
+        assert!(COMPACT_APPEARANCE_ACTIONS
+            .into_iter()
+            .all(|action| !state.wants_native(action)));
         assert!(!state.wants_native(Action::Quit));
         state.compact = true;
         assert!(state.wants_native(Action::TemporaryHide));
         assert!(state.wants_native(Action::ResizeWider));
+        assert!(COMPACT_APPEARANCE_ACTIONS
+            .into_iter()
+            .all(|action| state.wants_native(action)));
         assert!(!state.wants_native(Action::ToggleImmersive));
         state.editor_active = true;
         assert!(ACTIONS

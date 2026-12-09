@@ -37,6 +37,7 @@ static const ReaderTextStyle noTextStyle = { -1, 0 };
 @property NSRect readerFrame;
 @property NSRect compactFrame;
 @property CompactVisibility compactVisibility;
+@property (weak, nullable) NSMenu *compactAppearanceMenu;
 @property NSRect hiddenFrame;
 @property (strong, nullable) NSTimer *revealTimer;
 @property NSUInteger modeRevision;
@@ -75,6 +76,137 @@ static ReaderWindowState *windowState(NSWindow *window) {
         objc_setAssociatedObject(window, &readerWindowStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return state;
+}
+
+typedef NS_ENUM(int, CompactMenuAction) {
+    CompactMenuActionMode = 1,
+    CompactMenuActionSize = 2,
+    CompactMenuActionFont = 3,
+};
+
+typedef void (*CompactMenuCompletion)(void *, int, int, const char *);
+
+@interface CompactAppearanceMenuTarget : NSObject <NSMenuDelegate>
+@property (copy) NSString *currentFont;
+@property (weak) NSMenu *moreFontsMenu;
+@property BOOL listedMoreFonts;
+@property (strong) NSMenuItem *selection;
+- (void)chooseItem:(NSMenuItem *)item;
+@end
+
+static NSMenuItem *compactMenuItem(CompactAppearanceMenuTarget *target, NSString *title,
+                                   CompactMenuAction action, id value, BOOL checked) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(chooseItem:) keyEquivalent:@""];
+    item.target = target;
+    item.tag = action;
+    item.representedObject = value;
+    item.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    return item;
+}
+
+@implementation CompactAppearanceMenuTarget
+- (void)chooseItem:(NSMenuItem *)item {
+    self.selection = item;
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu != self.moreFontsMenu || self.listedMoreFonts) {
+        return;
+    }
+    self.listedMoreFonts = YES;
+    [menu removeAllItems];
+    NSSet<NSString *> *favorites = [NSSet setWithArray:@[@"PingFang SC", @"Songti SC", @"Menlo"]];
+    NSArray<NSString *> *families = [NSFontManager.sharedFontManager.availableFontFamilies
+        sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    for (NSString *family in families) {
+        if (family.length == 0 || [family hasPrefix:@"."] || [favorites containsObject:family]) {
+            continue;
+        }
+        [menu addItem:compactMenuItem(self, family, CompactMenuActionFont, family,
+                                      [family isEqualToString:self.currentFont])];
+    }
+    if (menu.numberOfItems == 0) {
+        [menu addItemWithTitle:@"无其他字体" action:NULL keyEquivalent:@""].enabled = NO;
+    }
+}
+@end
+
+void zj_show_compact_appearance_menu(void *nativeWindow, int mode, const char *font, int size,
+                                     int typographyOnly, CompactMenuCompletion completion, void *context) {
+    NSWindow *window = (__bridge NSWindow *)nativeWindow;
+    ReaderWindowState *state = windowState(window);
+    if (state.mode != ReaderModeCompact || state.compactVisibility != CompactVisible ||
+        !window.isVisible || NSApp.isHidden || window.isMiniaturized || state.compactAppearanceMenu != nil) {
+        return;
+    }
+
+    CompactAppearanceMenuTarget *target = [CompactAppearanceMenuTarget new];
+    target.currentFont = [NSString stringWithUTF8String:font];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    if (!typographyOnly) {
+        NSArray<NSString *> *modes = @[@"自动排版", @"仅锁定排版（默认）", @"锁定排版和配色"];
+        for (int index = 0; index < (int)modes.count; index++) {
+            [menu addItem:compactMenuItem(target, modes[index], CompactMenuActionMode, @(index), mode == index)];
+        }
+    }
+    if (typographyOnly || mode != 0) {
+        if (!typographyOnly) {
+            [menu addItem:NSMenuItem.separatorItem];
+        }
+        NSMenuItem *sizeLabel = [menu addItemWithTitle:[NSString stringWithFormat:@"当前字号 %d", size]
+                                               action:NULL keyEquivalent:@""];
+        sizeLabel.enabled = NO;
+        NSMenuItem *increase = compactMenuItem(target, @"增大字号", CompactMenuActionSize, @1, NO);
+        increase.enabled = size < 23;
+        [menu addItem:increase];
+        NSMenuItem *decrease = compactMenuItem(target, @"减小字号", CompactMenuActionSize, @(-1), NO);
+        decrease.enabled = size > 11;
+        [menu addItem:decrease];
+
+        NSMenu *fonts = typographyOnly ? menu : [[NSMenu alloc] initWithTitle:@"字体"];
+        if (typographyOnly) {
+            [fonts addItem:NSMenuItem.separatorItem];
+        }
+        fonts.autoenablesItems = NO;
+        NSArray<NSArray<NSString *> *> *choices = @[
+            @[@"系统无衬线", @"__reader-sans"],
+            @[@"苹方", @"PingFang SC"],
+            @[@"宋体", @"Songti SC"],
+            @[@"等宽（Menlo）", @"Menlo"],
+        ];
+        for (NSArray<NSString *> *choice in choices) {
+            [fonts addItem:compactMenuItem(target, choice[0], CompactMenuActionFont, choice[1],
+                                           [choice[1] isEqualToString:target.currentFont])];
+        }
+        NSMenu *moreFonts = [[NSMenu alloc] initWithTitle:@"更多字体"];
+        moreFonts.autoenablesItems = NO;
+        moreFonts.delegate = target;
+        target.moreFontsMenu = moreFonts;
+        [moreFonts addItemWithTitle:@"载入字体" action:NULL keyEquivalent:@""].enabled = NO;
+        [fonts addItemWithTitle:@"更多字体" action:NULL keyEquivalent:@""].submenu = moreFonts;
+        if (!typographyOnly) {
+            [menu addItemWithTitle:@"字体" action:NULL keyEquivalent:@""].submenu = fonts;
+        }
+    }
+
+    state.compactAppearanceMenu = menu;
+    NSRect frame = window.frame;
+    NSPoint origin = typographyOnly ? NSMakePoint(NSMinX(frame) + 12, NSMinY(frame)) : NSEvent.mouseLocation;
+    BOOL choseItem = [menu popUpMenuPositioningItem:nil atLocation:origin inView:nil];
+    state.compactAppearanceMenu = nil;
+    NSMenuItem *selection = target.selection;
+    if (!choseItem || selection == nil || state.mode != ReaderModeCompact ||
+        state.compactVisibility != CompactVisible || !window.isVisible) {
+        return;
+    }
+    if (selection.tag == CompactMenuActionFont) {
+        NSString *family = selection.representedObject;
+        completion(context, CompactMenuActionFont, 0, family.UTF8String);
+    } else {
+        NSNumber *value = selection.representedObject;
+        completion(context, (int)selection.tag, value.intValue, NULL);
+    }
 }
 
 static CGFloat clamp(CGFloat value, CGFloat lower, CGFloat upper) {
@@ -200,6 +332,7 @@ void zj_handle_reader_hide_shortcut(void *nativeWindow, int permanent, unsigned 
     }
 
     if (state.compactVisibility == CompactVisible) {
+        [state.compactAppearanceMenu cancelTracking];
         state.hiddenFrame = window.frame;
         state.modeRevision++;
         [window orderOut:nil];
@@ -270,6 +403,7 @@ int zj_set_reader_window_mode(void *nativeWindow, int requestedMode) {
     } else {
         NSRect requestedFrame = oldFrame;
         if (state.mode == ReaderModeCompact) {
+            [state.compactAppearanceMenu cancelTracking];
             state.compactFrame = oldFrame;
             cancelCompactReveal(state);
             state.compactVisibility = CompactVisible;

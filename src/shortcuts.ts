@@ -3,10 +3,12 @@ import defaults from './defaultShortcuts.json'
 export const shortcutActions = [
   'importBooks', 'searchLibrary', 'openSettings', 'addBookmark',
   'toggleImmersive', 'toggleCompact', 'previous', 'next', 'resizeNarrower',
-  'resizeWider', 'exitMode', 'temporaryHide', 'togglePermanentHide', 'quit',
+  'resizeWider', 'openCompactTypography', 'cycleCompactAppearance',
+  'exitMode', 'temporaryHide', 'togglePermanentHide', 'quit',
 ] as const
 
 export const hideActions = ['temporaryHide', 'togglePermanentHide'] as const
+export const compactAppearanceActions = ['openCompactTypography', 'cycleCompactAppearance'] as const
 
 export type ShortcutAction = typeof shortcutActions[number]
 export type ShortcutModifier = 'alt' | 'control' | 'meta' | 'shift'
@@ -39,6 +41,8 @@ export const shortcutNames: Record<ShortcutAction, string> = {
   next: '下一章或下一行',
   resizeNarrower: '缩窄悬浮条',
   resizeWider: '加宽悬浮条',
+  openCompactTypography: '调整悬浮条字体',
+  cycleCompactAppearance: '切换悬浮条锁定状态',
   exitMode: '退出阅读模式或返回书架',
   temporaryHide: '临时隐藏',
   togglePermanentHide: '永久隐藏或恢复',

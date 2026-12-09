@@ -803,7 +803,7 @@ button { color: inherit; }
   padding-inline: 12px;
   color: var(--compact-fg, var(--ink));
   background: var(--compact-bg, var(--surface));
-  font: 500 var(--compact-font-size, 15px)/1.15 var(--reader-family);
+  font: 500 var(--compact-font-size, 15px)/1.15 var(--compact-font-family, var(--reader-family));
   cursor: grab;
   user-select: none;
 }

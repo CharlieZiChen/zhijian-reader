@@ -1,3 +1,4 @@
+mod compact_appearance;
 mod library;
 mod reader;
 mod reader_shortcuts;
@@ -144,6 +145,7 @@ pub fn run() {
             add_bookmark,
             remove_bookmark,
             remove_book,
+            compact_appearance::show_compact_appearance_menu,
             reader_shortcuts::get_shortcut_settings,
             reader_shortcuts::set_shortcut_settings,
             reader_shortcuts::set_shortcut_editor_active,

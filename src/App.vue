@@ -7,6 +7,10 @@ import { open } from '@tauri-apps/plugin-dialog'
 import Icon from './Icon.vue'
 import BookCover from './BookCover.vue'
 import ShortcutSettingsDialog from './ShortcutSettings.vue'
+import {
+  compactTypographyKey, manualCompactSize, nextCompactAppearanceMode, readCompactTypography, updateCompactAppearance,
+  type CompactAppearance, type CompactAppearanceAction, type CompactPalette,
+} from './compactAppearance'
 import { compactLinePosition, findCompactLine, layoutCompactLines, type CompactLine } from './compactLines'
 import {
   defaultShortcutSettings, shortcutActionForEvent, shortcutAriaLabel, shortcutLabel,
@@ -79,10 +83,16 @@ const changingMode = ref(false)
 const captureStatus = ref<CaptureStatus>('unknown')
 const capturePromptOpen = ref(false)
 const requestingCapturePermission = ref(false)
+const compactPanel = ref<HTMLElement | null>(null)
 const compactViewport = ref<HTMLElement | null>(null)
 const compactLines = shallowRef<CompactLine[]>([])
 const compactLineIndex = ref(0)
 const backdrop = shallowRef<Backdrop | null>(null)
+const compactAppearance = shallowRef<CompactAppearance>({
+  mode: 'auto',
+  manual: readCompactTypography(localStorage.getItem(compactTypographyKey)),
+  palette: null,
+})
 
 let noticeTimer: number | undefined
 let saveTimer: number | undefined
@@ -91,6 +101,8 @@ let resizeFrame = 0
 let backdropTimer: number | undefined
 let backdropSession = 0
 let backdropSampling = false
+let backdropRequest: Promise<Backdrop | null> | undefined
+let compactMenuOpen = false
 let captureStatusRequest: Promise<CaptureStatus> | undefined
 let capturePromptShown = false
 let capturePermissionRequested = false
@@ -130,17 +142,31 @@ const readerStyle = computed(() => ({
   '--reader-family': settings.value.face === 'serif' ? 'var(--serif)' : 'var(--sans)',
 }))
 const compactText = computed(() => compactLines.value[compactLineIndex.value]?.text ?? '')
-const compactFontSize = computed(() => {
+const automaticCompactSize = computed(() => {
   const sampled = backdrop.value?.fontSize
   // Keep one line within the compact window's fixed height.
   return typeof sampled === 'number' && Number.isFinite(sampled) && sampled > 0
     ? Math.max(10, Math.min(24, Math.round(sampled))) : 15
 })
+const automaticCompactTypography = computed(() => ({
+  font: settings.value.face === 'serif' ? 'Songti SC' : '__reader-sans',
+  size: automaticCompactSize.value,
+}))
+const manualCompactTypography = computed(() =>
+  compactAppearance.value.mode === 'auto' ? null : compactAppearance.value.manual)
+const compactFontSize = computed(() => manualCompactTypography.value?.size ?? automaticCompactSize.value)
+const compactFontFamily = computed(() => {
+  const font = manualCompactTypography.value?.font
+  if (font === '__reader-sans') return 'var(--sans)'
+  if (font === 'Songti SC') return 'var(--serif)'
+  return font ? `${JSON.stringify(font)}, var(--reader-family)` : undefined
+})
 const compactStyle = computed(() => ({
   ...readerStyle.value,
-  '--compact-bg': backdrop.value?.background,
-  '--compact-fg': backdrop.value?.foreground,
+  '--compact-bg': compactAppearance.value.palette?.background ?? backdrop.value?.background,
+  '--compact-fg': compactAppearance.value.palette?.foreground ?? backdrop.value?.foreground,
   '--compact-font-size': `${compactFontSize.value}px`,
+  '--compact-font-family': compactFontFamily.value,
 }))
 const currentBookPercent = computed(() => {
   const count = currentBook.value?.chapterCount ?? 0
@@ -165,7 +191,13 @@ function shortcutTitle(title: string, action: ShortcutAction): string {
 }
 
 const compactHelp = computed(() => [
-  backdrop.value ? '已匹配背景' : captureStatus.value === 'granted' ? '正在获取背景' : '正在使用阅读主题',
+  compactAppearance.value.mode === 'appearance' ? '已锁定排版和配色'
+    : compactAppearance.value.mode === 'typography' ? '仅锁定排版' : '自动排版',
+  compactAppearance.value.mode === 'appearance' ? '配色已固定'
+    : backdrop.value ? '已匹配背景' : captureStatus.value === 'granted' ? '正在获取背景' : '正在使用阅读主题',
+  '右键设置排版',
+  `${keyLabel('openCompactTypography', true)} 调整字体和字号`,
+  `${keyLabel('cycleCompactAppearance', true)} 切换锁定状态`,
   `${keyLabel('previous', true)} / ${keyLabel('next', true)} 或滚轮逐行切换`,
   `${keyLabel('resizeNarrower')} / ${keyLabel('resizeWider')} 调整宽度`,
   `${keyLabel('temporaryHide', true)} 隐藏 ${shortcutSettings.value.temporaryHideSeconds} 秒`,
@@ -532,7 +564,61 @@ function onCompactWheel(event: WheelEvent) {
 }
 
 function dragCompactWindow(event: MouseEvent) {
-  if (event.button === 0) void getCurrentWindow().startDragging().catch(error => console.error(error))
+  if (event.button !== 0 || event.ctrlKey) return
+  event.preventDefault()
+  void getCurrentWindow().startDragging().catch(error => console.error(error))
+}
+
+function displayedCompactPalette(): CompactPalette | null {
+  if (!compactPanel.value) return null
+  const { backgroundColor, color } = getComputedStyle(compactPanel.value)
+  return { background: backgroundColor, foreground: color }
+}
+
+async function openCompactAppearanceMenu(typographyOnly = false) {
+  if (compactMenuOpen || !compactPanel.value || readingMode.value !== 'compact' || changingMode.value) return
+  const displayed = displayedCompactPalette()
+  compactMenuOpen = true
+  stopBackdropSampling(false)
+  try {
+    const current = compactAppearance.value.manual ?? automaticCompactTypography.value
+    const action = await invoke<CompactAppearanceAction | null>('show_compact_appearance_menu', {
+      mode: compactAppearance.value.mode,
+      font: current.font,
+      size: manualCompactSize(current.size),
+      typographyOnly,
+    })
+    if (action && !destroyed && readingMode.value === 'compact' && !changingMode.value) {
+      applyCompactAppearance(action, displayed)
+    }
+  } catch (error) {
+    console.error('无法打开悬浮条排版菜单', error)
+  } finally {
+    compactMenuOpen = false
+    if (!destroyed) startBackdropSampling()
+  }
+}
+
+function applyCompactAppearance(action: CompactAppearanceAction, displayed: CompactPalette | null) {
+  const before = compactAppearance.value
+  const next = updateCompactAppearance(before, action, automaticCompactTypography.value, displayed)
+  if (next === before) return
+  compactAppearance.value = next
+  if (next.mode !== before.mode) {
+    if (next.mode === 'appearance') stopBackdropSampling(false)
+    else if (before.mode === 'appearance') startBackdropSampling()
+  }
+  if (next.manual && next.manual !== before.manual) {
+    try {
+      localStorage.setItem(compactTypographyKey, JSON.stringify(next.manual))
+    } catch (error) {
+      console.error('无法保存悬浮条排版', error)
+    }
+  }
+}
+
+function resetCompactAppearance() {
+  compactAppearance.value = { mode: 'auto', manual: compactAppearance.value.manual, palette: null }
 }
 
 async function resizeCompactWindow(delta: number) {
@@ -588,15 +674,16 @@ async function refreshCaptureStatus(fresh = false): Promise<CaptureStatus> {
   return captureStatusRequest
 }
 
-function stopBackdropSampling() {
+function stopBackdropSampling(resetColors = true) {
   ++backdropSession
   backdropSampling = false
   window.clearTimeout(backdropTimer)
-  backdrop.value = null
+  if (resetColors) backdrop.value = null
 }
 
 function startBackdropSampling() {
-  if (backdropSampling || readingMode.value !== 'compact') return
+  if (backdropSampling || compactMenuOpen || readingMode.value !== 'compact' ||
+      compactAppearance.value.mode === 'appearance') return
   backdropSampling = true
   const session = ++backdropSession
   let nextPreflight = 0
@@ -609,7 +696,12 @@ function startBackdropSampling() {
     if (captureStatus.value === 'granted') {
       try {
         // The native sample checks whether the compact window is actually visible.
-        const appearance = await invoke<Backdrop | null>('sample_reader_backdrop')
+        // A sample from before a rapid lock/unlock can still be finishing.
+        if (backdropRequest) await backdropRequest.catch(() => null)
+        if (session !== backdropSession) return
+        backdropRequest = invoke<Backdrop | null>('sample_reader_backdrop')
+          .finally(() => { backdropRequest = undefined })
+        const appearance = await backdropRequest
         const previous = backdrop.value
         if (session === backdropSession && appearance && captureStatus.value === 'granted' &&
           (appearance.background !== previous?.background || appearance.foreground !== previous?.foreground ||
@@ -647,6 +739,7 @@ async function changeReaderMode(mode: ReadingMode, focusContent = true) {
       startBackdropSampling()
     } else {
       stopBackdropSampling()
+      resetCompactAppearance()
       if (position && position.chapterIndex === chapterIndex.value) scrollToPosition(position)
       if (focusContent) readerScroll.value?.focus({ preventScroll: true })
     }
@@ -776,6 +869,7 @@ function closeReader() {
   flushPosition()
   ++openRequest
   stopBackdropSampling()
+  resetCompactAppearance()
   currentBook.value = null
   chapter.value = null
   compactLines.value = []
@@ -852,7 +946,8 @@ async function dispatchNativeShortcut(action: ShortcutAction) {
   if (blocksGlobalShortcut()) return
   if (readingMode.value === 'compact' &&
     (action === 'previous' || action === 'next' || action === 'addBookmark' ||
-      action === 'resizeNarrower' || action === 'resizeWider')) {
+      action === 'resizeNarrower' || action === 'resizeWider' ||
+      action === 'openCompactTypography' || action === 'cycleCompactAppearance')) {
     if (!await invoke<boolean>('is_reader_window_visible') || readingMode.value !== 'compact' || blocksGlobalShortcut()) return
   }
   handleShortcut(action, true)
@@ -929,6 +1024,16 @@ function handleShortcut(action: ShortcutAction, fromGlobal = false): boolean {
     case 'resizeWider':
       if (mode !== 'compact') return false
       void resizeCompactWindow(action === 'resizeNarrower' ? -72 : 72)
+      return true
+    case 'openCompactTypography':
+      if (mode !== 'compact' || changingMode.value || compactMenuOpen) return false
+      void openCompactAppearanceMenu(true)
+      return true
+    case 'cycleCompactAppearance':
+      if (mode !== 'compact' || changingMode.value || compactMenuOpen) return false
+      applyCompactAppearance(
+        { type: 'mode', value: nextCompactAppearanceMode[compactAppearance.value.mode] }, displayedCompactPalette(),
+      )
       return true
     case 'exitMode':
       if (mode !== 'normal') void changeReaderMode('normal', !fromGlobal)
@@ -1015,7 +1120,7 @@ watch(compactViewport, viewport => {
   }
 })
 
-watch(compactFontSize, () => {
+watch([compactFontSize, compactFontFamily], () => {
   if (readingMode.value === 'compact') rebuildCompactLines()
 }, { flush: 'post' })
 
@@ -1166,8 +1271,9 @@ onBeforeUnmount(() => {
       </main>
     </template>
 
-    <main v-else-if="readingMode === 'compact'" class="compact-reader" :style="compactStyle"
-      aria-label="摸鱼模式" @mousedown.prevent="dragCompactWindow" @wheel="onCompactWheel">
+    <main v-else-if="readingMode === 'compact'" ref="compactPanel" class="compact-reader" :style="compactStyle"
+      aria-label="摸鱼模式" @mousedown="dragCompactWindow" @wheel="onCompactWheel"
+      @contextmenu.prevent.stop="openCompactAppearanceMenu()">
       <div ref="compactViewport" class="compact-text" tabindex="0" aria-live="polite" :title="compactHelp">
         {{ chapterLoading ? '正在打开章节…' : chapterError ? '无法打开章节' : compactText || '本章没有可显示的文字' }}
       </div>
